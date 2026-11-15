@@ -519,5 +519,6 @@ export const InfoSections: React.FC<InfoSectionsProps> = ({
         </div>
       )}
     </>
+    
   );
 };
