@@ -47,24 +47,162 @@ export function removeWatermark(
   position: { x: number; y: number; width: number; height: number },
   options: { alphaGain?: number; logoValue?: number } = {}
 ): void {
-  const { x, y, width, height } = position;
-  const gain =
+  const { x, y, width: rw, height: rh } = position;
+  const userGain =
     Number.isFinite(options.alphaGain) && (options.alphaGain ?? 0) > 0
       ? options.alphaGain!
       : 1;
   const logoValue = options.logoValue ?? 255;
+  const imgW = imageData.width;
+  const data = imageData.data;
 
-  for (let row = 0; row < height; row++) {
-    for (let col = 0; col < width; col++) {
-      const imgIdx = ((y + row) * imageData.width + (x + col)) * 4;
-      const alphaIdx = row * width + col;
-      let alpha = alphaMap[alphaIdx] * gain;
-      if (alpha < ALPHA_THRESHOLD) continue;
-      alpha = Math.min(alpha, MAX_ALPHA);
+  // 1. Directional Clean-Boundary Background Estimator (bgEst):
+  // For every pixel (r, c) in the ROI, interpolate the local background RGB from the nearest
+  // unwatermarked pixels (alphaMap < 0.01) to the Left, Right, Top, and Bottom.
+  const bgEst = new Float32Array(rw * rh * 3);
+  for (let r = 0; r < rh; r++) {
+    for (let c = 0; c < rw; c++) {
+      let wSum = 0;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+
+      // Left boundary
+      for (let cl = c - 1; cl >= 0; cl--) {
+        if (alphaMap[r * rw + cl] < 0.01) {
+          const d = c - cl;
+          const w = 1 / (d * d);
+          const idx = ((y + r) * imgW + (x + cl)) * 4;
+          rSum += data[idx] * w;
+          gSum += data[idx + 1] * w;
+          bSum += data[idx + 2] * w;
+          wSum += w;
+          break;
+        }
+      }
+      // Right boundary
+      for (let cr = c + 1; cr < rw; cr++) {
+        if (alphaMap[r * rw + cr] < 0.01) {
+          const d = cr - c;
+          const w = 1 / (d * d);
+          const idx = ((y + r) * imgW + (x + cr)) * 4;
+          rSum += data[idx] * w;
+          gSum += data[idx + 1] * w;
+          bSum += data[idx + 2] * w;
+          wSum += w;
+          break;
+        }
+      }
+      // Top boundary
+      for (let ru = r - 1; ru >= 0; ru--) {
+        if (alphaMap[ru * rw + c] < 0.01) {
+          const d = r - ru;
+          const w = 1 / (d * d);
+          const idx = ((y + ru) * imgW + (x + c)) * 4;
+          rSum += data[idx] * w;
+          gSum += data[idx + 1] * w;
+          bSum += data[idx + 2] * w;
+          wSum += w;
+          break;
+        }
+      }
+      // Bottom boundary
+      for (let rd = r + 1; rd < rh; rd++) {
+        if (alphaMap[rd * rw + c] < 0.01) {
+          const d = rd - r;
+          const w = 1 / (d * d);
+          const idx = ((y + rd) * imgW + (x + c)) * 4;
+          rSum += data[idx] * w;
+          gSum += data[idx + 1] * w;
+          bSum += data[idx + 2] * w;
+          wSum += w;
+          break;
+        }
+      }
+
+      const bi = (r * rw + c) * 3;
+      if (wSum > 0) {
+        bgEst[bi] = rSum / wSum;
+        bgEst[bi + 1] = gSum / wSum;
+        bgEst[bi + 2] = bSum / wSum;
+      } else {
+        const idx = ((y + r) * imgW + (x + c)) * 4;
+        bgEst[bi] = data[idx];
+        bgEst[bi + 1] = data[idx + 1];
+        bgEst[bi + 2] = data[idx + 2];
+      }
+    }
+  }
+
+  // 2. Linear Least-Squares Optimal Gain Calibration & Anti-Black-Star Guard:
+  // Solves W - bgEst = optScale * alphaMap * (logoValue - bgEst) over the star core.
+  let sumNum = 0;
+  let sumDen = 0;
+  for (let r = 0; r < rh; r++) {
+    for (let c = 0; c < rw; c++) {
+      const a = alphaMap[r * rw + c] * userGain;
+      if (a < 0.06) continue;
+      const bi = (r * rw + c) * 3;
+      const bgLum =
+        0.299 * bgEst[bi] + 0.587 * bgEst[bi + 1] + 0.114 * bgEst[bi + 2];
+      const idx = ((y + r) * imgW + (x + c)) * 4;
+      const lum =
+        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      const diff = logoValue >= 128 ? lum - bgLum : bgLum - lum;
+      const span =
+        logoValue >= 128
+          ? Math.max(12, 255 - bgLum)
+          : Math.max(12, bgLum);
+      const pred = a * span;
+      sumNum += diff * pred;
+      sumDen += pred * pred;
+    }
+  }
+
+  const optScale = sumDen > 0 ? sumNum / sumDen : 0;
+  // If optScale <= 0.05, there is NO bright watermark at this location — do NOT subtract
+  // white from dark pixels (prevents stamping a black star on non-watermarked areas!).
+  if (optScale <= 0.05) {
+    return;
+  }
+
+  const clampedScale = Math.max(0.25, Math.min(1.65, optScale));
+
+  // 3. Inverse Alpha Unblending + Edge-Rim Stabilization + Local Floor Clamp:
+  for (let row = 0; row < rh; row++) {
+    for (let col = 0; col < rw; col++) {
+      const alphaIdx = row * rw + col;
+      const aBase = alphaMap[alphaIdx] * userGain;
+      if (aBase < ALPHA_THRESHOLD) continue;
+
+      const alpha = Math.min(aBase * clampedScale, 0.95);
+      const imgIdx = ((y + row) * imgW + (x + col)) * 4;
+      const bi = alphaIdx * 3;
+
+      // Normalized relative alpha (0..1 across the star peak) for smooth rim suppression
+      const normA = Math.min(1, aBase / 0.45);
+      const blend = Math.min(0.55, Math.pow(normA, 0.35) * 0.55);
+
       for (let c = 0; c < 3; c++) {
-        const watermarked = imageData.data[imgIdx + c];
-        const original = (watermarked - alpha * logoValue) / (1.0 - alpha);
-        imageData.data[imgIdx + c] = Math.max(0, Math.min(255, Math.round(original)));
+        const watermarked = data[imgIdx + c];
+        const bVal = bgEst[bi + c];
+        let restored = (watermarked - alpha * logoValue) / (1.0 - alpha);
+
+        // Smoothly suppress any 1px JPEG/resampling rim using directional background estimate
+        restored = restored * (1 - blend) + bVal * blend;
+
+        // Hard floor & ceiling clamp so it NEVER creates a black star or bright halo
+        if (logoValue >= 128) {
+          const minSafe = Math.min(watermarked, bVal * 0.85);
+          const maxSafe = Math.max(watermarked, bVal * 1.15);
+          restored = Math.max(minSafe, Math.min(maxSafe, restored));
+        } else {
+          const minSafe = Math.min(watermarked, bVal * 0.85);
+          const maxSafe = Math.max(watermarked, bVal * 1.15);
+          restored = Math.max(minSafe, Math.min(maxSafe, restored));
+        }
+
+        data[imgIdx + c] = Math.max(0, Math.min(255, Math.round(restored)));
       }
     }
   }
@@ -102,7 +240,7 @@ export function getRoi(
   height: number,
   wm: WatermarkBox
 ): { x: number; y: number; width: number; height: number } {
-  const pad = Math.round(wm.size * 0.6);
+  const pad = Math.max(6, Math.round(wm.size * 0.45));
   const rx = Math.max(0, Math.min(width - 1, wm.x - pad));
   const ry = Math.max(0, Math.min(height - 1, wm.y - pad));
   const rw = Math.max(1, Math.min(width - rx, wm.width + pad * 2));
@@ -200,23 +338,21 @@ export function getAdaptiveImagePreset(
   if (presetKey === 'classic') {
     return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white' };
   }
+  const minDim = Math.min(width, height || width);
+  const scaleRatio = Math.max(0.25, Math.min(1.5, minDim / 1536));
   if (presetKey === 'nanonets') {
-    const minDim = Math.min(width, height || width);
-    const scaleRatio = Math.max(0.25, Math.min(1.5, minDim / 1536));
-    const adaptiveOffset = Math.round(-96 * scaleRatio);
+    const adaptiveOffset = Math.round(-24 * scaleRatio);
     return {
-      gain: 0.75,
+      gain: 0.85,
       offsetX: adaptiveOffset,
       offsetY: adaptiveOffset,
-      sizeScale: 1.05,
+      sizeScale: 1.0,
       polarity: 'white',
     };
   }
-  const minDim = Math.min(width, height || width);
-  const scaleRatio = Math.max(0.25, Math.min(1.5, minDim / 1536));
-  const adaptiveOffset = Math.round(-128 * scaleRatio);
+  const adaptiveOffset = Math.round(-36 * scaleRatio);
   return {
-    gain: 0.6,
+    gain: 0.85,
     offsetX: adaptiveOffset,
     offsetY: adaptiveOffset,
     sizeScale: 1.0,
@@ -230,19 +366,18 @@ export function getAdaptiveVideoPreset(
   height = 720
 ): TunerOptions {
   if (presetKey === 'corner') {
-    return { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white' };
+    return { gain: 0.85, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white' };
   }
   if (presetKey === 'sparkle') {
     const minDim = Math.min(width, height || width);
-    const m = Math.max(16, Math.round(192 * (minDim / 1536)));
-    const s = Math.max(24, Math.round(96 * (minDim / 1536)));
-    const baseDim = Math.min(width, height);
+    const m = Math.max(12, Math.round(64 * (minDim / 1536)));
+    const s = Math.max(20, Math.round(96 * (minDim / 1536)));
     const veoBase = getVeoWatermarkInfo(width, height);
     return {
-      gain: 0.6,
+      gain: 0.85,
       offsetX: Math.max(0, width - m - s) - veoBase.x,
       offsetY: Math.max(0, height - m - s) - veoBase.y,
-      sizeScale: Math.round((s / veoBase.size) * 100) / 100,
+      sizeScale: Number((s / veoBase.size).toFixed(4)),
       polarity: 'white',
     };
   }
@@ -250,7 +385,7 @@ export function getAdaptiveVideoPreset(
   const scaleRatio = Math.max(0.3, Math.min(1.5, minDim / 720));
   const adaptiveOffset = Math.round(-24 * scaleRatio);
   return {
-    gain: 0.6,
+    gain: 0.85,
     offsetX: adaptiveOffset,
     offsetY: adaptiveOffset,
     sizeScale: 1.0,
@@ -258,7 +393,7 @@ export function getAdaptiveVideoPreset(
   };
 }
 
-// ── Multi-Scale NCC + Edge Gradient Auto-Detection ──
+// ── Multi-Scale 4-Quadrant Star Prominence + NCC Auto-Detection ──
 const alphaTemplateCache = new Map<
   number,
   { raw: Uint8ClampedArray; alphas: Float32Array; gradMag: Float32Array; size: number }
@@ -301,137 +436,120 @@ export function evaluateCandidateMatch(
   height: number,
   bgImg: HTMLImageElement,
   box: { x: number; y: number; size: number }
-): { score: number; variance: number } {
+): { score: number; variance: number; estGain: number } {
   const { x, y, size } = box;
-  if (x < 0 || y < 0 || x + size > width || y + size > height || size <= 0) {
-    return { score: -1, variance: 0 };
+  if (x < 0 || y < 0 || x + size > width || y + size > height || size < 12) {
+    return { score: -1, variance: 0, estGain: 0.85 };
   }
   const template = getAlphaTemplateData(bgImg, size);
-  const { alphas, gradMag } = template;
-  let sumL = 0,
-    sumA = 0;
-  let sumL2 = 0,
-    sumA2 = 0;
+  const { alphas } = template;
+  const data = imageData.data;
+
+  let sumCore = 0;
+  let sumCoreA = 0;
+  let nCore = 0;
+  let sumMid = 0;
+  let nMid = 0;
+  let sumOut = 0;
+  let nOut = 0;
+  const qSum = [0, 0, 0, 0];
+  const qN = [0, 0, 0, 0];
+
+  let sumL = 0;
+  let sumA = 0;
+  let sumL2 = 0;
+  let sumA2 = 0;
   let sumLA = 0;
-  let sumInvL = 0;
-  let sumInvL2 = 0;
-  let sumInvLA = 0;
-  let sumG = 0,
-    sumGA = 0;
-  let sumG2 = 0,
-    sumGA2 = 0;
-  let sumGGA = 0;
   let n = 0;
-  let nGrad = 0;
-  const step = size > 80 ? 2 : 1;
+
+  const half = size / 2;
+  const step = size > 96 ? 2 : 1;
 
   for (let r = 0; r < size; r += step) {
     const imgRow = y + r;
     for (let col = 0; col < size; col += step) {
       const imgCol = x + col;
       const imgIdx = (imgRow * width + imgCol) * 4;
-      const alphaIdx = r * size + col;
-      const rVal = imageData.data[imgIdx];
-      const gVal = imageData.data[imgIdx + 1];
-      const bVal = imageData.data[imgIdx + 2];
-      const lum = 0.299 * rVal + 0.587 * gVal + 0.114 * bVal;
-      const invLum = 255.0 - lum;
-      const alpha = alphas[alphaIdx];
+      const alpha = alphas[r * size + col];
+      const lum =
+        0.299 * data[imgIdx] +
+        0.587 * data[imgIdx + 1] +
+        0.114 * data[imgIdx + 2];
+
       sumL += lum;
       sumA += alpha;
       sumL2 += lum * lum;
       sumA2 += alpha * alpha;
       sumLA += lum * alpha;
-      sumInvL += invLum;
-      sumInvL2 += invLum * invLum;
-      sumInvLA += invLum * alpha;
       n++;
 
-      if (
-        r > 0 &&
-        r < size - 1 &&
-        col > 0 &&
-        col < size - 1 &&
-        imgRow > 0 &&
-        imgRow < height - 1 &&
-        imgCol > 0 &&
-        imgCol < width - 1
-      ) {
-        const leftIdx = (imgRow * width + (imgCol - 1)) * 4;
-        const rightIdx = (imgRow * width + (imgCol + 1)) * 4;
-        const upIdx = ((imgRow - 1) * width + imgCol) * 4;
-        const downIdx = ((imgRow + 1) * width + imgCol) * 4;
-        const lumLeft =
-          0.299 * imageData.data[leftIdx] +
-          0.587 * imageData.data[leftIdx + 1] +
-          0.114 * imageData.data[leftIdx + 2];
-        const lumRight =
-          0.299 * imageData.data[rightIdx] +
-          0.587 * imageData.data[rightIdx + 1] +
-          0.114 * imageData.data[rightIdx + 2];
-        const lumUp =
-          0.299 * imageData.data[upIdx] +
-          0.587 * imageData.data[upIdx + 1] +
-          0.114 * imageData.data[upIdx + 2];
-        const lumDown =
-          0.299 * imageData.data[downIdx] +
-          0.587 * imageData.data[downIdx + 1] +
-          0.114 * imageData.data[downIdx + 2];
-        const gx = lumRight - lumLeft;
-        const gy = lumDown - lumUp;
-        const imgGrad = Math.sqrt(gx * gx + gy * gy);
-        const aGrad = gradMag[alphaIdx];
-        sumG += imgGrad;
-        sumGA += aGrad;
-        sumG2 += imgGrad * imgGrad;
-        sumGA2 += aGrad * aGrad;
-        sumGGA += imgGrad * aGrad;
-        nGrad++;
+      if (alpha >= 0.30) {
+        sumCore += lum;
+        sumCoreA += alpha;
+        nCore++;
+      } else if (alpha >= 0.06) {
+        sumMid += lum;
+        nMid++;
+      } else if (alpha < 0.015) {
+        sumOut += lum;
+        nOut++;
+        const qi = (r < half ? 0 : 2) + (col < half ? 0 : 1);
+        qSum[qi] += lum;
+        qN[qi]++;
       }
     }
   }
 
-  if (n === 0) return { score: -1, variance: 0 };
+  if (n === 0 || nCore === 0 || nOut === 0) {
+    return { score: -1, variance: 0, estGain: 0.85 };
+  }
+
+  const meanCore = sumCore / nCore;
+  const meanMid = nMid > 0 ? sumMid / nMid : meanCore;
+  const meanOut = sumOut / nOut;
+  const deltaCore = meanCore - meanOut;
+
+  // Condition 1: Star core must be brighter than rays and outer background
+  if (deltaCore < 2.2 || meanCore < meanMid - 0.5) {
+    return { score: 0, variance: 0, estGain: 0.85 };
+  }
+
+  // Condition 2: 4-Quadrant Prominence — star core must be brighter than the surrounding
+  // corner quadrants (prevents diagonal handrails or bright edges from triggering false matches!)
+  let validQuads = 0;
+  for (let q = 0; q < 4; q++) {
+    const qMean = qN[q] > 0 ? qSum[q] / qN[q] : meanOut;
+    if (meanCore > qMean + 2.0 || qMean > 246) {
+      validQuads++;
+    }
+  }
+  if (validQuads < 4) {
+    return { score: 0, variance: 0, estGain: 0.85 };
+  }
+
+  // Condition 3: Positive Spatial Cross-Correlation (NCC) with the 4-pointed star template
   const meanL = sumL / n;
   const meanA = sumA / n;
   const varL = Math.max(0, sumL2 / n - meanL * meanL);
   const varA = Math.max(0, sumA2 / n - meanA * meanA);
-  if (varA <= 0.0001) {
-    return { score: 0, variance: varL };
+  if (varL < 0.5 || varA <= 0.00001) {
+    return { score: 0, variance: varL, estGain: 0.85 };
   }
 
-  let nccWhite = 0;
-  if (varL > 0.5) {
-    const covLA = sumLA / n - meanL * meanA;
-    nccWhite = covLA / Math.sqrt(varL * varA);
+  const covLA = sumLA / n - meanL * meanA;
+  const ncc = covLA / Math.sqrt(varL * varA);
+  if (ncc <= 0.14) {
+    return { score: 0, variance: varL, estGain: 0.85 };
   }
 
-  let nccDark = 0;
-  const meanInvL = sumInvL / n;
-  const varInvL = Math.max(0, sumInvL2 / n - meanInvL * meanInvL);
-  if (varInvL > 0.5 && meanL > 160) {
-    const covInvLA = sumInvLA / n - meanInvL * meanA;
-    nccDark = covInvLA / Math.sqrt(varInvL * varA);
-  }
-  const nccLum = Math.max(nccWhite, nccDark);
+  const meanCoreA = sumCoreA / nCore;
+  const estGain = Math.max(
+    0.45,
+    Math.min(1.25, deltaCore / (meanCoreA * Math.max(18, 255 - meanOut)))
+  );
+  const score = ncc * Math.min(1.6, deltaCore / 10.0);
 
-  let nccGrad = 0;
-  if (nGrad > 10) {
-    const meanG = sumG / nGrad;
-    const meanGA = sumGA / nGrad;
-    const varG = Math.max(0, sumG2 / nGrad - meanG * meanG);
-    const varGA = Math.max(0, sumGA2 / nGrad - meanGA * meanGA);
-    if (varG > 0.5 && varGA > 0.0001) {
-      const covGGA = sumGGA / nGrad - meanG * meanGA;
-      nccGrad = Math.max(0, covGGA / Math.sqrt(varG * varGA));
-    }
-  }
-
-  let fusedScore = nccLum * 0.65 + nccGrad * 0.35;
-  if (varL < 20) {
-    fusedScore = Math.max(fusedScore, nccLum * 0.4 + nccGrad * 0.6);
-  }
-  return { score: Math.max(0, fusedScore), variance: varL };
+  return { score, variance: varL, estGain };
 }
 
 export function detectWatermarkCandidate(
@@ -441,150 +559,121 @@ export function detectWatermarkCandidate(
   bgImg: HTMLImageElement
 ): DetectionResult {
   const minDim = Math.min(width, height);
-  const baseRatio = minDim / 1536;
   const base = getWatermarkInfo(width, height);
 
-  const layoutFamilies = [
-    {
-      presetKey: 'new',
-      name: 'Gemini & Nano Banana (Adaptive)',
-      baseSize: base.size,
-      calcPos: (s: number) => {
-        const m = Math.max(8, Math.round(192 * baseRatio));
-        return { x: Math.max(0, width - m - s), y: Math.max(0, height - m - s) };
-      },
-      gain: 0.6,
-      prior: 1.08,
-    },
-    {
-      presetKey: 'classic',
-      name: 'Imagen 3 & Classic Corner',
-      baseSize: base.size,
-      calcPos: (s: number) => {
-        const m = Math.max(8, Math.round(64 * baseRatio));
-        return { x: Math.max(0, width - m - s), y: Math.max(0, height - m - s) };
-      },
-      gain: 1.0,
-      prior: 1.04,
-    },
-    {
-      presetKey: 'new',
-      name: 'Gemini & Nanonets (Fixed 96px Inset)',
-      baseSize: 96,
-      calcPos: (s: number) => {
-        const m = minDim >= 1400 ? 192 : Math.round(128 * Math.max(0.5, minDim / 1024));
-        return { x: Math.max(0, width - m - s), y: Math.max(0, height - m - s) };
-      },
-      gain: 0.6,
-      prior: 1.02,
-    },
-    {
-      presetKey: 'classic',
-      name: 'Classic Corner (Fixed 96px)',
-      baseSize: 96,
-      calcPos: (s: number) => {
-        const m = minDim >= 1024 ? 64 : 32;
-        return { x: Math.max(0, width - m - s), y: Math.max(0, height - m - s) };
-      },
-      gain: 1.0,
-      prior: 1.01,
-    },
-  ];
+  // Stage 1: Full Bottom-Right Corner Multi-Scale Scan
+  // Covers all Gemini, Nano Banana, Imagen 3, and Nanonets watermark sizes & margins (native or resized)
+  const minSize = Math.max(16, Math.floor((minDim * 0.036) / 2) * 2);
+  const maxSize = Math.min(
+    Math.min(width, height) - 12,
+    Math.max(96, Math.ceil((minDim * 0.115) / 2) * 2)
+  );
+  const sizeStep = minDim > 900 ? 4 : 2;
+  const candidateSizes = new Set<number>();
+  for (let s = minSize; s <= maxSize; s += sizeStep) {
+    candidateSizes.add(s);
+  }
+  if (48 >= minSize && 48 <= maxSize) candidateSizes.add(48);
+  if (64 >= minSize && 64 <= maxSize) candidateSizes.add(64);
+  if (96 >= minSize && 96 <= maxSize) candidateSizes.add(96);
+  candidateSizes.add(base.size);
 
-  const scalePyramid = [0.55, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.7];
-  let bestMatch: {
-    layout: (typeof layoutFamilies)[0];
-    size: number;
-    scale: number;
+  const minMargin = Math.max(6, Math.round(minDim * 0.018));
+  const maxMargin = Math.min(
+    Math.min(width, height) - minSize - 4,
+    Math.max(80, Math.round(minDim * 0.15))
+  );
+  const marginStep = Math.max(2, Math.round(minDim * 0.007));
+
+  let best: {
     x: number;
     y: number;
+    size: number;
     score: number;
+    estGain: number;
   } | null = null;
-  let bestScore = -1;
 
-  for (const layout of layoutFamilies) {
-    for (const scale of scalePyramid) {
-      const s = Math.max(
-        16,
-        Math.min(Math.round(layout.baseSize * scale), Math.min(width, height) - 8)
-      );
-      const pos = layout.calcPos(s);
-      const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
-        x: pos.x,
-        y: pos.y,
-        size: s,
-      });
-      const weightedScore = score * (layout.prior || 1.0);
-      if (weightedScore > bestScore) {
-        bestScore = weightedScore;
-        bestMatch = {
-          layout,
-          size: s,
-          scale,
-          x: pos.x,
-          y: pos.y,
-          score: weightedScore,
-        };
-      }
-    }
-  }
-
-  if (bestMatch && bestMatch.score > 0.05) {
-    let refinedX = bestMatch.x;
-    let refinedY = bestMatch.y;
-    let refinedSize = bestMatch.size;
-    let refinedScore = bestMatch.score;
-    const fineSizes = [
-      Math.max(16, Math.round(bestMatch.size * 0.9)),
-      Math.max(16, Math.round(bestMatch.size * 0.95)),
-      bestMatch.size,
-      Math.min(Math.min(width, height) - 8, Math.round(bestMatch.size * 1.05)),
-      Math.min(Math.min(width, height) - 8, Math.round(bestMatch.size * 1.1)),
-    ];
-    const uniqueSizes = [...new Set(fineSizes)];
-    for (const testSize of uniqueSizes) {
-      for (let dy = -16; dy <= 16; dy += 4) {
-        for (let dx = -16; dx <= 16; dx += 4) {
-          const testX = Math.max(0, Math.min(width - testSize, bestMatch.x + dx));
-          const testY = Math.max(0, Math.min(height - testSize, bestMatch.y + dy));
-          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
-            x: testX,
-            y: testY,
-            size: testSize,
+  for (const s of candidateSizes) {
+    for (let m = minMargin; m <= maxMargin; m += marginStep) {
+      const baseX = width - m - s;
+      const baseY = height - m - s;
+      for (let dy = -marginStep; dy <= marginStep; dy += marginStep) {
+        for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
+          const tx = baseX + dx;
+          const ty = baseY + dy;
+          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+            x: tx,
+            y: ty,
+            size: s,
           });
-          const weightedScore = score * (bestMatch.layout.prior || 1.0);
-          if (weightedScore > refinedScore) {
-            refinedScore = weightedScore;
-            refinedX = testX;
-            refinedY = testY;
-            refinedSize = testSize;
+          if (!best || res.score > best.score) {
+            best = {
+              x: tx,
+              y: ty,
+              size: s,
+              score: res.score,
+              estGain: res.estGain,
+            };
           }
         }
       }
     }
-    const calculatedScale = Math.round((refinedSize / base.size) * 100) / 100;
+  }
+
+  // Stage 2: 1-Pixel Fine Alignment around the best star candidate
+  if (best && best.score > 0.06) {
+    let refX = best.x;
+    let refY = best.y;
+    let refSize = best.size;
+    let refScore = best.score;
+    let refGain = best.estGain;
+
+    const fineRadius = Math.max(4, marginStep);
+    for (let ds = -3; ds <= 3; ds++) {
+      const testSize = Math.max(14, best.size + ds);
+      for (let dy = -fineRadius; dy <= fineRadius; dy++) {
+        for (let dx = -fineRadius; dx <= fineRadius; dx++) {
+          const tx = width - (width - best.x - best.size) - testSize + dx;
+          const ty = height - (height - best.y - best.size) - testSize + dy;
+          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+            x: tx,
+            y: ty,
+            size: testSize,
+          });
+          if (res.score > refScore) {
+            refScore = res.score;
+            refX = tx;
+            refY = ty;
+            refSize = testSize;
+            refGain = res.estGain;
+          }
+        }
+      }
+    }
+
+    const exactScale = Number((refSize / base.size).toFixed(4));
     return {
-      matchFound: refinedScore >= 0.1,
-      score: Math.min(1.0, refinedScore),
-      presetKey: bestMatch.layout.presetKey,
-      name: `${bestMatch.layout.name} (${refinedSize}px)`,
-      offsetX: refinedX - base.x,
-      offsetY: refinedY - base.y,
-      sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
-      gain: bestMatch.layout.gain || 0.6,
+      matchFound: true,
+      score: Math.min(1.0, refScore),
+      presetKey: 'new',
+      name: `Gemini & Nano Banana (${refSize}px Locked)`,
+      offsetX: refX - base.x,
+      offsetY: refY - base.y,
+      sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
+      gain: Number(refGain.toFixed(3)),
     };
   }
 
-  const fallbackOffset = Math.round(-128 * baseRatio);
+  // Safe default if no watermark was detected (offsetX=0, offsetY=0 — never -128!)
   return {
     matchFound: false,
-    score: bestScore > 0 ? bestScore : 0,
-    presetKey: 'new',
-    name: 'Gemini & Nano Banana (Adaptive)',
-    offsetX: fallbackOffset,
-    offsetY: fallbackOffset,
+    score: 0,
+    presetKey: 'classic',
+    name: 'Gemini & Imagen 3 (Standard Corner)',
+    offsetX: 0,
+    offsetY: 0,
     sizeScale: 1.0,
-    gain: 0.6,
+    gain: 0.85,
   };
 }
 
@@ -594,143 +683,115 @@ export function detectVideoWatermarkCandidate(
   height: number,
   bgImg: HTMLImageElement
 ): DetectionResult {
-  const baseDim = Math.min(width, height);
+  const minDim = Math.min(width, height);
   const veoBase = getVeoWatermarkInfo(width, height);
 
-  const layoutFamilies = [
-    {
-      presetKey: 'veo',
-      name: 'Gemini Omni & Google Flow (Adaptive Inset)',
-      baseSize: veoBase.size,
-      calcPos: (s: number) => {
-        const adaptiveOffset = Math.round(-24 * (baseDim / 720));
-        return {
-          x: Math.max(0, Math.min(width - s, veoBase.x + adaptiveOffset)),
-          y: Math.max(0, Math.min(height - s, veoBase.y + adaptiveOffset)),
-        };
-      },
-      gain: 0.6,
-      prior: 1.06,
-    },
-    {
-      presetKey: 'corner',
-      name: 'Gemini Veo 3 & Nanonets Video (Corner)',
-      baseSize: veoBase.size,
-      calcPos: (s: number) => ({
-        x: Math.max(0, Math.min(width - s, veoBase.x)),
-        y: Math.max(0, Math.min(height - s, veoBase.y)),
-      }),
-      gain: 0.6,
-      prior: 1.02,
-    },
-    {
-      presetKey: 'sparkle',
-      name: 'Gemini Sparkle (Standard Video)',
-      baseSize: Math.max(24, Math.round(96 * (baseDim / 1536))),
-      calcPos: (s: number) => {
-        const m = Math.max(16, Math.round(192 * (baseDim / 1536)));
-        return {
-          x: Math.max(0, width - m - s),
-          y: Math.max(0, height - m - s),
-        };
-      },
-      gain: 0.6,
-      prior: 1.01,
-    },
-  ];
+  const minSize = Math.max(18, Math.floor((minDim * 0.036) / 2) * 2);
+  const maxSize = Math.min(
+    Math.min(width, height) - 12,
+    Math.max(96, Math.ceil((minDim * 0.115) / 2) * 2)
+  );
+  const sizeStep = minDim > 900 ? 4 : 2;
+  const candidateSizes = new Set<number>();
+  for (let s = minSize; s <= maxSize; s += sizeStep) {
+    candidateSizes.add(s);
+  }
+  candidateSizes.add(veoBase.size);
 
-  const scalePyramid = [0.65, 0.85, 1.0, 1.2, 1.45];
-  let bestMatch: {
-    layout: (typeof layoutFamilies)[0];
-    size: number;
-    scale: number;
+  const minMargin = Math.max(6, Math.round(minDim * 0.018));
+  const maxMargin = Math.min(
+    Math.min(width, height) - minSize - 4,
+    Math.max(80, Math.round(minDim * 0.15))
+  );
+  const marginStep = Math.max(2, Math.round(minDim * 0.008));
+
+  let best: {
     x: number;
     y: number;
+    size: number;
     score: number;
+    estGain: number;
   } | null = null;
-  let bestScore = -1;
 
-  for (const layout of layoutFamilies) {
-    for (const scale of scalePyramid) {
-      const s = Math.max(
-        16,
-        Math.min(Math.round(layout.baseSize * scale), Math.min(width, height) - 8)
-      );
-      const pos = layout.calcPos(s);
-      const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
-        x: pos.x,
-        y: pos.y,
-        size: s,
-      });
-      const weightedScore = score * (layout.prior || 1.0);
-      if (weightedScore > bestScore) {
-        bestScore = weightedScore;
-        bestMatch = {
-          layout,
-          size: s,
-          scale,
-          x: pos.x,
-          y: pos.y,
-          score: weightedScore,
-        };
-      }
-    }
-  }
-
-  if (bestMatch && bestMatch.score > 0.05) {
-    let refinedX = bestMatch.x;
-    let refinedY = bestMatch.y;
-    let refinedSize = bestMatch.size;
-    let refinedScore = bestMatch.score;
-    const fineSizes = [
-      Math.max(16, Math.round(bestMatch.size * 0.92)),
-      bestMatch.size,
-      Math.min(Math.min(width, height) - 8, Math.round(bestMatch.size * 1.08)),
-    ];
-    const uniqueSizes = [...new Set(fineSizes)];
-    for (const testSize of uniqueSizes) {
-      for (let dy = -16; dy <= 16; dy += 4) {
-        for (let dx = -16; dx <= 16; dx += 4) {
-          const testX = Math.max(0, Math.min(width - testSize, bestMatch.x + dx));
-          const testY = Math.max(0, Math.min(height - testSize, bestMatch.y + dy));
-          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
-            x: testX,
-            y: testY,
-            size: testSize,
+  for (const s of candidateSizes) {
+    for (let m = minMargin; m <= maxMargin; m += marginStep) {
+      const baseX = width - m - s;
+      const baseY = height - m - s;
+      for (let dy = -marginStep; dy <= marginStep; dy += marginStep) {
+        for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
+          const tx = baseX + dx;
+          const ty = baseY + dy;
+          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+            x: tx,
+            y: ty,
+            size: s,
           });
-          const weightedScore = score * (bestMatch.layout.prior || 1.0);
-          if (weightedScore > refinedScore) {
-            refinedScore = weightedScore;
-            refinedX = testX;
-            refinedY = testY;
-            refinedSize = testSize;
+          if (!best || res.score > best.score) {
+            best = {
+              x: tx,
+              y: ty,
+              size: s,
+              score: res.score,
+              estGain: res.estGain,
+            };
           }
         }
       }
     }
-    const calculatedScale = Math.round((refinedSize / veoBase.size) * 100) / 100;
+  }
+
+  if (best && best.score > 0.06) {
+    let refX = best.x;
+    let refY = best.y;
+    let refSize = best.size;
+    let refScore = best.score;
+    let refGain = best.estGain;
+
+    const fineRadius = Math.max(4, marginStep);
+    for (let ds = -2; ds <= 2; ds++) {
+      const testSize = Math.max(16, best.size + ds);
+      for (let dy = -fineRadius; dy <= fineRadius; dy++) {
+        for (let dx = -fineRadius; dx <= fineRadius; dx++) {
+          const tx = width - (width - best.x - best.size) - testSize + dx;
+          const ty = height - (height - best.y - best.size) - testSize + dy;
+          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+            x: tx,
+            y: ty,
+            size: testSize,
+          });
+          if (res.score > refScore) {
+            refScore = res.score;
+            refX = tx;
+            refY = ty;
+            refSize = testSize;
+            refGain = res.estGain;
+          }
+        }
+      }
+    }
+
+    const exactScale = Number((refSize / veoBase.size).toFixed(4));
     return {
-      matchFound: refinedScore >= 0.08,
-      score: Math.min(1.0, refinedScore),
-      presetKey: bestMatch.layout.presetKey,
-      name: `${bestMatch.layout.name} (${refinedSize}px)`,
-      offsetX: refinedX - veoBase.x,
-      offsetY: refinedY - veoBase.y,
-      sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
-      gain: bestMatch.layout.gain || 0.6,
+      matchFound: true,
+      score: Math.min(1.0, refScore),
+      presetKey: 'veo',
+      name: `Gemini Omni & Google Flow (${refSize}px Locked)`,
+      offsetX: refX - veoBase.x,
+      offsetY: refY - veoBase.y,
+      sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
+      gain: Number(refGain.toFixed(3)),
     };
   }
 
-  const fallbackOffset = Math.round(-24 * (baseDim / 720));
   return {
     matchFound: false,
-    score: bestScore > 0 ? bestScore : 0,
+    score: 0,
     presetKey: 'veo',
-    name: 'Gemini Omni & Google Flow (Adaptive Inset)',
-    offsetX: fallbackOffset,
-    offsetY: fallbackOffset,
+    name: 'Gemini Omni & Google Flow (Standard)',
+    offsetX: 0,
+    offsetY: 0,
     sizeScale: 1.0,
-    gain: 0.6,
+    gain: 0.85,
   };
 }
 
@@ -767,7 +828,9 @@ export class WatermarkEngine {
     opts: Partial<TunerOptions> = {}
   ) {
     const base = getWatermarkInfo(width, height);
-    return cleanFrame(this.bg96, fullImageData, width, height, base, opts);
+    const wm = resolveBox(base, width, height, opts);
+    const templateImg = wm.size <= 56 ? this.bg48 : this.bg96;
+    return cleanFrame(templateImg, fullImageData, width, height, base, opts);
   }
 
   async exportCleanImage(
@@ -811,8 +874,9 @@ export class WatermarkEngine {
     // ONLY unblend the corner Gemini watermark if explicitly in Watermark Remover mode!
     // In No-AI-Tag Shield mode (removeWatermarkEnabled === false), the corner is 100% untouched.
     if (removeWatermarkEnabled) {
+      const templateImg = wm.size <= 56 ? this.bg48 : this.bg96;
       const { patch, roi } = cleanFrame(
-        this.bg96,
+        templateImg,
         workingData,
         width,
         height,

@@ -657,7 +657,24 @@ export default function App() {
       if (!imgEngine || !imageBitmapData || !imageFile) return;
       setIsImageProcessing(true);
       try {
-        const activeOpts = customTuner || imgTuner;
+        let activeOpts = customTuner || imgTuner;
+        // If user hasn't opened manual Fine-Tune sliders, verify auto-detection on current bitmap
+        if (!customTuner && !showFineTune && mode !== 'aitag_shield') {
+          const det = detectWatermarkCandidate(
+            imageBitmapData,
+            imgDimensions.width,
+            imgDimensions.height,
+            imgEngine.bg96
+          );
+          activeOpts = {
+            gain: det.gain,
+            offsetX: det.offsetX,
+            offsetY: det.offsetY,
+            sizeScale: det.sizeScale,
+            polarity: 'white',
+          };
+          setImgTuner(activeOpts);
+        }
         const activeMime = customMime || exportMime;
         const activeScale = customScale || exportScale;
         // CRITICAL: In No-AI-Tag Shield (mode === 'aitag_shield'), NEVER unblend the corner watermark
@@ -677,7 +694,7 @@ export default function App() {
           activeMime,
           activeScale,
           shouldRemoveWm,
-          true
+          mode === 'aitag_shield' || stripAiMetadata
         );
         inspectFileAiSignatures(blob)
           .then((rep) => setCleanAiReport(rep))
