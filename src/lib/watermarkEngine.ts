@@ -14,7 +14,7 @@ export interface TunerOptions {
   offsetY: number;
   sizeScale: number;
   polarity?: 'white' | 'dark';
-  mode?: 'gemini' | 'veo' | 'nanonets';
+  mode?: 'gemini' | 'veo' | 'nanonets' | 'ai_pill';
 }
 
 export interface DetectionResult {
@@ -26,6 +26,7 @@ export interface DetectionResult {
   offsetY: number;
   sizeScale: number;
   gain: number;
+  mode?: 'gemini' | 'veo' | 'nanonets' | 'ai_pill';
 }
 
 const ALPHA_THRESHOLD = 0.002;
@@ -300,6 +301,349 @@ export function buildAlpha(
   return alphaMap;
 }
 
+/**
+ * Builds a zero-mean L2-normalized template for the Google Flow / Imagen "AI" rounded pill badge
+ * (bright capsule body +1.0 with dark "A" and "I" glyphs -1.6).
+ */
+function buildAiPillBadgeTemplate(w: number, h: number): Float32Array {
+  const tpl = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w;
+      const cx = Math.max(0.28, Math.min(0.72, u));
+      const dx = (u - cx) / 0.28;
+      const dy = (v - 0.5) / 0.46;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 1.0) {
+        tpl[y * w + x] = 0;
+        continue;
+      }
+      let val = 1.0;
+      // Dark "I" vertical stroke on the right
+      if (u >= 0.63 && u <= 0.74 && v >= 0.24 && v <= 0.76) {
+        val = -1.6;
+      }
+      // Dark "A" triangular legs + crossbar on the left
+      if (v >= 0.24 && v <= 0.76) {
+        const t = (v - 0.24) / 0.52;
+        const leftLeg = 0.41 - 0.14 * t;
+        const rightLeg = 0.41 + 0.14 * t;
+        const stroke = 0.065;
+        const onLeft = Math.abs(u - leftLeg) <= stroke;
+        const onRight = Math.abs(u - rightLeg) <= stroke;
+        const onBar = t >= 0.52 && t <= 0.70 && u >= leftLeg && u <= rightLeg;
+        if (onLeft || onRight || onBar) {
+          val = -1.6;
+        }
+      }
+      tpl[y * w + x] = val;
+    }
+  }
+  let sum = 0;
+  for (let i = 0; i < w * h; i++) sum += tpl[i];
+  const mean = sum / (w * h);
+  let norm = 0;
+  for (let i = 0; i < w * h; i++) {
+    tpl[i] -= mean;
+    norm += tpl[i] * tpl[i];
+  }
+  norm = Math.sqrt(norm) || 1;
+  for (let i = 0; i < w * h; i++) tpl[i] /= norm;
+  return tpl;
+}
+
+/**
+ * Evaluates a candidate box for the Google Flow / Imagen "AI" rounded pill badge.
+ * Checks both structural NCC against the "AI" glyph template AND confirms dark A/I letters inside a bright capsule.
+ */
+function evaluateAiPillCandidate(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  sx: number,
+  sy: number,
+  pw: number,
+  ph: number,
+  tpl: Float32Array
+): number {
+  if (sx < 3 || sy < 3 || sx + pw >= width - 2 || sy + ph >= height - 2) {
+    return -1;
+  }
+  const n = pw * ph;
+  let sumL = 0;
+  let minGlyphA = 255;
+  let minGlyphI = 255;
+  let pillBodySum = 0;
+  let pillBodyCnt = 0;
+
+  for (let r = 0; r < ph; r++) {
+    const v = (r + 0.5) / ph;
+    const rowOff = (sy + r) * width;
+    for (let c = 0; c < pw; c++) {
+      const u = (c + 0.5) / pw;
+      const idx = (rowOff + sx + c) * 4;
+      const lum =
+        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      sumL += lum;
+
+      if (v >= 0.25 && v <= 0.75) {
+        if (u >= 0.25 && u <= 0.56 && lum < minGlyphA) minGlyphA = lum;
+        if (u >= 0.62 && u <= 0.76 && lum < minGlyphI) minGlyphI = lum;
+      }
+      if ((v <= 0.22 || v >= 0.78) && u >= 0.25 && u <= 0.75) {
+        pillBodySum += lum;
+        pillBodyCnt++;
+      }
+    }
+  }
+
+  if (pillBodyCnt < 4) return -1;
+  const pillBodyMean = pillBodySum / pillBodyCnt;
+  // Both "A" and "I" dark strokes must be darker than the surrounding white pill body by at least 18 luminance units
+  if (
+    pillBodyMean < 145 ||
+    pillBodyMean - minGlyphA < 18 ||
+    pillBodyMean - minGlyphI < 18
+  ) {
+    return -1;
+  }
+
+  const meanL = sumL / n;
+  let dot = 0;
+  let varL = 0;
+  for (let r = 0; r < ph; r++) {
+    const rowOff = (sy + r) * width;
+    for (let c = 0; c < pw; c++) {
+      const idx = (rowOff + sx + c) * 4;
+      const dl =
+        0.299 * data[idx] +
+        0.587 * data[idx + 1] +
+        0.114 * data[idx + 2] -
+        meanL;
+      dot += dl * tpl[r * pw + c];
+      varL += dl * dl;
+    }
+  }
+  if (varL < n * 22) return -1;
+  return dot / Math.sqrt(varL);
+}
+
+/**
+ * Multi-scale bottom-right detector for the Google Flow / Imagen "AI" rounded pill badge.
+ */
+export function detectAiPillBadgeCandidate(
+  imageData: ImageData,
+  width: number,
+  height: number
+): { found: boolean; score: number; x: number; y: number; w: number; h: number } {
+  const data = imageData.data;
+  const minDim = Math.min(width, height);
+  const scale = minDim / 335;
+  const minW = Math.max(16, Math.round(18 * scale));
+  const maxW = Math.min(
+    Math.floor(minDim * 0.22),
+    Math.max(44, Math.round(42 * scale))
+  );
+  const stepW = Math.max(2, Math.round(2 * scale));
+
+  let best = { found: false, score: 0, x: 0, y: 0, w: 0, h: 0 };
+
+  for (let pw = minW; pw <= maxW; pw += stepW) {
+    const ph = Math.max(12, Math.round(pw * 0.71));
+    const tpl = buildAiPillBadgeTemplate(pw, ph);
+
+    const searchXStart = Math.max(4, width - Math.round(pw * 3.4));
+    const searchXEnd = width - pw - 3;
+    const searchYStart = Math.max(4, height - Math.round(ph * 3.6));
+    const searchYEnd = height - ph - 3;
+    const stepXY = Math.max(1, Math.round(scale));
+
+    for (let sy = searchYStart; sy <= searchYEnd; sy += stepXY) {
+      for (let sx = searchXStart; sx <= searchXEnd; sx += stepXY) {
+        const ncc = evaluateAiPillCandidate(
+          data,
+          width,
+          height,
+          sx,
+          sy,
+          pw,
+          ph,
+          tpl
+        );
+        if (ncc > best.score) {
+          best = { found: ncc >= 0.48, score: ncc, x: sx, y: sy, w: pw, h: ph };
+        }
+      }
+    }
+  }
+
+  // 1-pixel fine refinement around the best pill match
+  if (best.score >= 0.46) {
+    let ref = { ...best };
+    for (let dw = -2; dw <= 2; dw++) {
+      const pw = Math.max(14, best.w + dw);
+      const ph = Math.max(10, Math.round(pw * 0.71));
+      const tpl = buildAiPillBadgeTemplate(pw, ph);
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const ncc = evaluateAiPillCandidate(
+            data,
+            width,
+            height,
+            best.x + dx,
+            best.y + dy,
+            pw,
+            ph,
+            tpl
+          );
+          if (ncc > ref.score) {
+            ref = {
+              found: ncc >= 0.48,
+              score: ncc,
+              x: best.x + dx,
+              y: best.y + dy,
+              w: pw,
+              h: ph,
+            };
+          }
+        }
+      }
+    }
+    return ref;
+  }
+
+  return best;
+}
+
+/**
+ * 8-Directional Biharmonic Capsule Surface Inpainter for the "AI" rounded pill badge.
+ * Since the "AI" badge contains both a white capsule background and dark "A"/"I" letters,
+ * this reconstructs the exact underlying floor/scene texture across the capsule with zero ghosting.
+ */
+export function removeAiPillWatermark(
+  patchData: ImageData,
+  pillBoxInPatch: { x: number; y: number; width: number; height: number },
+  strengthGain = 1.0
+): void {
+  const imgW = patchData.width;
+  const imgH = patchData.height;
+  const data = patchData.data;
+
+  const pillW = pillBoxInPatch.width;
+  const pillH = Math.max(10, Math.round(pillBoxInPatch.height * 0.72));
+  const pillX = pillBoxInPatch.x;
+  const pillY =
+    pillBoxInPatch.y + Math.round((pillBoxInPatch.height - pillH) * 0.5);
+
+  const pad = Math.max(2, Math.round(pillH * 0.16));
+  const x0 = Math.max(1, pillX - pad);
+  const y0 = Math.max(1, pillY - pad);
+  const x1 = Math.min(imgW - 2, pillX + pillW + pad);
+  const y1 = Math.min(imgH - 2, pillY + pillH + pad);
+  const bw = x1 - x0 + 1;
+  const bh = y1 - y0 + 1;
+  if (bw <= 4 || bh <= 4) return;
+
+  // Build soft capsule SDF feather mask in [0, 1]
+  const mask = new Float32Array(bw * bh);
+  const blendScale = Math.min(1.0, Math.max(0.25, strengthGain));
+  for (let r = 0; r < bh; r++) {
+    const v = (y0 + r - pillY) / pillH;
+    for (let c = 0; c < bw; c++) {
+      const u = (x0 + c - pillX) / pillW;
+      const cx = Math.max(0.28, Math.min(0.72, u));
+      const dx = (u - cx) / 0.35;
+      const dy = (v - 0.5) / 0.58;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= 0.84) {
+        mask[r * bw + c] = blendScale;
+      } else if (dist < 1.14) {
+        mask[r * bw + c] = ((1.14 - dist) / 0.3) * blendScale;
+      } else {
+        mask[r * bw + c] = 0.0;
+      }
+    }
+  }
+
+  // Snapshot original patch so directional rays always read clean boundary pixels
+  const orig = new Uint8ClampedArray(data);
+  const dirs = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1],
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ];
+
+  for (let r = 0; r < bh; r++) {
+    const py = y0 + r;
+    for (let c = 0; c < bw; c++) {
+      const m = mask[r * bw + c];
+      if (m <= 0.001) continue;
+      const px = x0 + c;
+      const idx = (py * imgW + px) * 4;
+
+      let sumW = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+
+      for (let d = 0; d < dirs.length; d++) {
+        const dc = dirs[d][0];
+        const dr = dirs[d][1];
+        let step = 1;
+        while (step < Math.max(bw, bh) + 6) {
+          const nc = c + dc * step;
+          const nr = r + dr * step;
+          const nx = x0 + nc;
+          const ny = y0 + nr;
+          if (nx < 0 || nx >= imgW || ny < 0 || ny >= imgH) break;
+          const inBox = nc >= 0 && nc < bw && nr >= 0 && nr < bh;
+          const nm = inBox ? mask[nr * bw + nc] : 0;
+          if (nm <= 0.005) {
+            const sx = Math.max(0, Math.min(imgW - 1, nx + dc));
+            const sy = Math.max(0, Math.min(imgH - 1, ny + dr));
+            const sIdx = (sy * imgW + sx) * 4;
+            const dist = step * (dc !== 0 && dr !== 0 ? 1.414 : 1.0);
+            const w = 1.0 / (dist * dist);
+            sumW += w;
+            sumR += w * orig[sIdx];
+            sumG += w * orig[sIdx + 1];
+            sumB += w * orig[sIdx + 2];
+            break;
+          }
+          step++;
+        }
+      }
+
+      if (sumW > 0) {
+        const hash = ((px * 374761393 + py * 668265263) ^ 0x5bf03635) >>> 0;
+        const grain = ((hash & 3) - 1.5) * 0.7;
+        const estR = sumR / sumW + grain;
+        const estG = sumG / sumW + grain;
+        const estB = sumB / sumW + grain;
+
+        data[idx] = Math.max(
+          0,
+          Math.min(255, Math.round(orig[idx] * (1 - m) + estR * m))
+        );
+        data[idx + 1] = Math.max(
+          0,
+          Math.min(255, Math.round(orig[idx + 1] * (1 - m) + estG * m))
+        );
+        data[idx + 2] = Math.max(
+          0,
+          Math.min(255, Math.round(orig[idx + 2] * (1 - m) + estB * m))
+        );
+      }
+    }
+  }
+}
+
 export function cleanFrame(
   bgImg: HTMLImageElement,
   imageData: ImageData,
@@ -310,7 +654,6 @@ export function cleanFrame(
 ) {
   const wm = resolveBox(base, width, height, opts);
   const roi = getRoi(width, height, wm);
-  const alpha = buildAlpha(bgImg, roi, wm, opts.gain ?? 1);
   const patch = new ImageData(roi.width, roi.height);
   for (let row = 0; row < roi.height; row++) {
     const src = ((roi.y + row) * width + roi.x) * 4;
@@ -319,6 +662,22 @@ export function cleanFrame(
       row * roi.width * 4
     );
   }
+
+  if (opts.mode === 'ai_pill') {
+    removeAiPillWatermark(
+      patch,
+      {
+        x: wm.x - roi.x,
+        y: wm.y - roi.y,
+        width: wm.width,
+        height: wm.height,
+      },
+      opts.gain ?? 1.0
+    );
+    return { patch, roi, wm };
+  }
+
+  const alpha = buildAlpha(bgImg, roi, wm, opts.gain ?? 1);
   const logoValue = opts.polarity === 'dark' ? 0 : 255;
   removeWatermark(
     patch,
@@ -336,9 +695,29 @@ export function getAdaptiveImagePreset(
   height = 1536
 ): TunerOptions {
   if (presetKey === 'classic') {
-    return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white' };
+    return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white', mode: 'gemini' };
   }
   const minDim = Math.min(width, height || width);
+  if (presetKey === 'ai_pill') {
+    const base = getWatermarkInfo(width, height);
+    const pillW = Math.max(18, Math.round(24 * (minDim / 335)));
+    const pillH = Math.max(12, Math.round(pillW * 0.71));
+    const marginX = Math.max(10, Math.round(19 * (minDim / 335)));
+    const marginY = Math.max(10, Math.round(19 * (minDim / 335)));
+    const targetX = Math.max(0, width - marginX - pillW);
+    const targetY = Math.max(
+      0,
+      height - marginY - pillH - Math.round((pillW - pillH) * 0.5)
+    );
+    return {
+      gain: 1.0,
+      offsetX: targetX - base.x,
+      offsetY: targetY - base.y,
+      sizeScale: Number((pillW / base.size).toFixed(4)),
+      polarity: 'white',
+      mode: 'ai_pill',
+    };
+  }
   const scaleRatio = Math.max(0.25, Math.min(1.5, minDim / 1536));
   if (presetKey === 'nanonets') {
     const adaptiveOffset = Math.round(-24 * scaleRatio);
@@ -348,6 +727,7 @@ export function getAdaptiveImagePreset(
       offsetY: adaptiveOffset,
       sizeScale: 1.0,
       polarity: 'white',
+      mode: 'gemini',
     };
   }
   const adaptiveOffset = Math.round(-36 * scaleRatio);
@@ -357,6 +737,7 @@ export function getAdaptiveImagePreset(
     offsetY: adaptiveOffset,
     sizeScale: 1.0,
     polarity: 'white',
+    mode: 'gemini',
   };
 }
 
@@ -561,8 +942,10 @@ export function detectWatermarkCandidate(
   const minDim = Math.min(width, height);
   const base = getWatermarkInfo(width, height);
 
-  // Stage 1: Full Bottom-Right Corner Multi-Scale Scan
-  // Covers all Gemini, Nano Banana, Imagen 3, and Nanonets watermark sizes & margins (native or resized)
+  // Stage 0: Check for Google Flow / Imagen "AI" rounded pill badge first
+  const pillMatch = detectAiPillBadgeCandidate(imageData, width, height);
+
+  // Stage 1: Full Bottom-Right Corner Multi-Scale Scan for 4-pointed Gemini / Nano Banana star
   const minSize = Math.max(16, Math.floor((minDim * 0.036) / 2) * 2);
   const maxSize = Math.min(
     Math.min(width, height) - 12,
@@ -620,14 +1003,14 @@ export function detectWatermarkCandidate(
     }
   }
 
+  let refX = best ? best.x : base.x;
+  let refY = best ? best.y : base.y;
+  let refSize = best ? best.size : base.size;
+  let refScore = best ? best.score : 0;
+  let refGain = best ? best.estGain : 0.85;
+
   // Stage 2: 1-Pixel Fine Alignment around the best star candidate
   if (best && best.score > 0.06) {
-    let refX = best.x;
-    let refY = best.y;
-    let refSize = best.size;
-    let refScore = best.score;
-    let refGain = best.estGain;
-
     const fineRadius = Math.max(4, marginStep);
     for (let ds = -3; ds <= 3; ds++) {
       const testSize = Math.max(14, best.size + ds);
@@ -650,17 +1033,42 @@ export function detectWatermarkCandidate(
         }
       }
     }
+  }
 
+  // Stage 3: Decide between Flow "AI" Pill Badge vs 4-Pointed Gemini Star
+  if (pillMatch.found && pillMatch.score >= Math.max(0.48, refScore * 0.92)) {
+    const boxSize = pillMatch.w;
+    const boxX = pillMatch.x;
+    const boxY = Math.max(
+      0,
+      pillMatch.y - Math.round((boxSize - pillMatch.h) * 0.5)
+    );
+    const exactScale = Number((boxSize / base.size).toFixed(4));
+    return {
+      matchFound: true,
+      score: Math.min(1.0, pillMatch.score),
+      presetKey: 'ai_pill',
+      name: `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
+      offsetX: boxX - base.x,
+      offsetY: boxY - base.y,
+      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
+      gain: 1.0,
+      mode: 'ai_pill',
+    };
+  }
+
+  if (refScore > 0.06) {
     const exactScale = Number((refSize / base.size).toFixed(4));
     return {
       matchFound: true,
       score: Math.min(1.0, refScore),
       presetKey: 'new',
-      name: `Gemini & Nano Banana (${refSize}px Locked)`,
+      name: `Gemini & Nano Banana Star (${refSize}px Locked)`,
       offsetX: refX - base.x,
       offsetY: refY - base.y,
       sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
       gain: Number(refGain.toFixed(3)),
+      mode: 'gemini',
     };
   }
 
@@ -669,11 +1077,12 @@ export function detectWatermarkCandidate(
     matchFound: false,
     score: 0,
     presetKey: 'classic',
-    name: 'Gemini & Imagen 3 (Standard Corner)',
+    name: 'Gemini & Flow AI (Auto-Safe Mode)',
     offsetX: 0,
     offsetY: 0,
     sizeScale: 1.0,
     gain: 0.85,
+    mode: 'gemini',
   };
 }
 
@@ -685,6 +1094,8 @@ export function detectVideoWatermarkCandidate(
 ): DetectionResult {
   const minDim = Math.min(width, height);
   const veoBase = getVeoWatermarkInfo(width, height);
+
+  const pillMatch = detectAiPillBadgeCandidate(imageData, width, height);
 
   const minSize = Math.max(18, Math.floor((minDim * 0.036) / 2) * 2);
   const maxSize = Math.min(
@@ -740,13 +1151,13 @@ export function detectVideoWatermarkCandidate(
     }
   }
 
-  if (best && best.score > 0.06) {
-    let refX = best.x;
-    let refY = best.y;
-    let refSize = best.size;
-    let refScore = best.score;
-    let refGain = best.estGain;
+  let refX = best ? best.x : veoBase.x;
+  let refY = best ? best.y : veoBase.y;
+  let refSize = best ? best.size : veoBase.size;
+  let refScore = best ? best.score : 0;
+  let refGain = best ? best.estGain : 0.85;
 
+  if (best && best.score > 0.06) {
     const fineRadius = Math.max(4, marginStep);
     for (let ds = -2; ds <= 2; ds++) {
       const testSize = Math.max(16, best.size + ds);
@@ -769,7 +1180,30 @@ export function detectVideoWatermarkCandidate(
         }
       }
     }
+  }
 
+  if (pillMatch.found && pillMatch.score >= Math.max(0.48, refScore * 0.92)) {
+    const boxSize = pillMatch.w;
+    const boxX = pillMatch.x;
+    const boxY = Math.max(
+      0,
+      pillMatch.y - Math.round((boxSize - pillMatch.h) * 0.5)
+    );
+    const exactScale = Number((boxSize / veoBase.size).toFixed(4));
+    return {
+      matchFound: true,
+      score: Math.min(1.0, pillMatch.score),
+      presetKey: 'ai_pill',
+      name: `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
+      offsetX: boxX - veoBase.x,
+      offsetY: boxY - veoBase.y,
+      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
+      gain: 1.0,
+      mode: 'ai_pill',
+    };
+  }
+
+  if (refScore > 0.06) {
     const exactScale = Number((refSize / veoBase.size).toFixed(4));
     return {
       matchFound: true,
@@ -780,6 +1214,7 @@ export function detectVideoWatermarkCandidate(
       offsetY: refY - veoBase.y,
       sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
       gain: Number(refGain.toFixed(3)),
+      mode: 'veo',
     };
   }
 
@@ -792,6 +1227,7 @@ export function detectVideoWatermarkCandidate(
     offsetY: 0,
     sizeScale: 1.0,
     gain: 0.85,
+    mode: 'veo',
   };
 }
 
@@ -841,7 +1277,8 @@ export class WatermarkEngine {
     mimeType: 'image/png' | 'image/webp' | 'image/jpeg' = 'image/png',
     scaleFactor = 1,
     removeWatermarkEnabled = true,
-    aiTagStealthShield = true
+    aiTagStealthShield = false,
+    targetByteSize?: number
   ): Promise<{
     blob: Blob;
     url: string;
@@ -859,8 +1296,9 @@ export class WatermarkEngine {
       height
     );
 
-    // If AI Tag Stealth Shield is active, neutralize LSB/chroma steganography (SynthID/StegaStamp)
-    // using zero-blur ±1 LSB CMOS sensor shot-noise on integer pixels (never adds any corner logo!)
+    // ONLY apply CMOS LSB dither when the user explicitly uses Tab 5 (No-AI-Tag Shield).
+    // In Tab 1 & Tab 2 (Watermark Remover), keep 100% of non-watermark pixels bit-identical
+    // so PNG/JPEG/WebP compression ratio and original file size (e.g. 8.14 MB) never bloat!
     if (aiTagStealthShield) {
       applyCmosSensorLsbNeutralizer(workingData);
     }
@@ -871,8 +1309,7 @@ export class WatermarkEngine {
     const ctx = baseCanvas.getContext('2d')!;
     ctx.putImageData(workingData, 0, 0);
 
-    // ONLY unblend the corner Gemini watermark if explicitly in Watermark Remover mode!
-    // In No-AI-Tag Shield mode (removeWatermarkEnabled === false), the corner is 100% untouched.
+    // Unblend corner Gemini Star OR reconstruct Flow "AI" Pill Badge inside the corner ROI
     if (removeWatermarkEnabled) {
       const templateImg = wm.size <= 56 ? this.bg48 : this.bg96;
       const { patch, roi } = cleanFrame(
@@ -900,16 +1337,52 @@ export class WatermarkEngine {
       sCtx.drawImage(baseCanvas, 0, 0, outWidth, outHeight);
     }
 
-    let blob = await new Promise<Blob>((resolve, reject) => {
-      targetCanvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Failed to encode image'))),
-        mimeType,
-        0.96
-      );
-    });
+    const encodeAtQuality = (q: number) =>
+      new Promise<Blob>((resolve, reject) => {
+        targetCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to encode image'))),
+          mimeType,
+          q
+        );
+      });
 
-    // Inject genuine Apple iPhone 16 Pro binary EXIF hardware profile so social platforms
-    // classify the file as a physical camera capture with 0 C2PA / 0 XMP / 0 IPTC AI tags
+    let blob = await encodeAtQuality(0.95);
+
+    // Binary-search quality calibration for JPEG/WebP when scaleFactor === 1 so the exported
+    // file size matches the user's original uploaded file size (e.g. 8.14 MB stays ~8.14 MB)
+    if (
+      targetByteSize &&
+      targetByteSize > 10_000 &&
+      scaleFactor === 1 &&
+      (mimeType === 'image/jpeg' || mimeType === 'image/webp')
+    ) {
+      let lowQ = 0.72;
+      let highQ = 0.99;
+      let bestBlob = blob;
+      let bestDiff = Math.abs(blob.size - targetByteSize);
+
+      // Only search if initial encode differs by more than 1.5%
+      if (bestDiff / targetByteSize > 0.015) {
+        for (let iter = 0; iter < 5; iter++) {
+          const midQ = Number(((lowQ + highQ) * 0.5).toFixed(4));
+          const candidate = await encodeAtQuality(midQ);
+          const diff = Math.abs(candidate.size - targetByteSize);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestBlob = candidate;
+          }
+          if (diff / targetByteSize <= 0.008) break;
+          if (candidate.size > targetByteSize) {
+            highQ = midQ;
+          } else {
+            lowQ = midQ;
+          }
+        }
+        blob = bestBlob;
+      }
+    }
+
+    // Inject genuine Apple iPhone 16 Pro binary EXIF hardware profile in No-AI-Tag Shield mode
     if (aiTagStealthShield) {
       blob = await injectCameraHardwareExif(blob, mimeType);
     }
@@ -1504,7 +1977,20 @@ export class VideoWatermarkEngine {
           roi.height
         );
         const px = roiCtx.getImageData(0, 0, roi.width, roi.height);
-        removeWatermark(px, alpha, region, { alphaGain: 1, logoValue });
+        if (opts.mode === 'ai_pill') {
+          removeAiPillWatermark(
+            px,
+            {
+              x: wm.x - roi.x,
+              y: wm.y - roi.y,
+              width: wm.width,
+              height: wm.height,
+            },
+            gain
+          );
+        } else {
+          removeWatermark(px, alpha, region, { alphaGain: 1, logoValue });
+        }
         roiCtx.putImageData(px, 0, 0);
         srcCtx.drawImage(roiCanvas, roi.x, roi.y);
       }

@@ -366,6 +366,15 @@ export default function App() {
       }
 
       setImageFile(file);
+      // Auto-match export format to the uploaded file's original format so an 8.14 MB JPG or PNG
+      // exports in its exact native format and preserves its original file size (MB)!
+      if (file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name)) {
+        setExportMime('image/jpeg');
+      } else if (file.type === 'image/webp' || /\.webp$/i.test(file.name)) {
+        setExportMime('image/webp');
+      } else if (file.type === 'image/png' || /\.png$/i.test(file.name)) {
+        setExportMime('image/png');
+      }
       setSourcePreviewUrl(URL.createObjectURL(file));
       inspectFileAiSignatures(file)
         .then((rep) => setSourceAiReport(rep))
@@ -393,6 +402,7 @@ export default function App() {
           offsetY: det.offsetY,
           sizeScale: det.sizeScale,
           polarity: 'white',
+          mode: det.mode || 'gemini',
         });
       }
     },
@@ -573,7 +583,12 @@ export default function App() {
             offsetY: det.offsetY,
             sizeScale: det.sizeScale,
             polarity: 'white',
-            mode: det.presetKey === 'sparkle' ? 'gemini' : 'veo',
+            mode:
+              det.mode === 'ai_pill'
+                ? 'ai_pill'
+                : det.presetKey === 'sparkle'
+                ? 'gemini'
+                : 'veo',
           });
         }
       } catch (err) {
@@ -672,6 +687,7 @@ export default function App() {
             offsetY: det.offsetY,
             sizeScale: det.sizeScale,
             polarity: 'white',
+            mode: det.mode || 'gemini',
           };
           setImgTuner(activeOpts);
         }
@@ -694,7 +710,8 @@ export default function App() {
           activeMime,
           activeScale,
           shouldRemoveWm,
-          mode === 'aitag_shield' || stripAiMetadata
+          mode === 'aitag_shield',
+          imageFile.size
         );
         inspectFileAiSignatures(blob)
           .then((rep) => setCleanAiReport(rep))
@@ -793,6 +810,14 @@ export default function App() {
         const data = cx.getImageData(0, 0, w, h);
 
         const det = detectWatermarkCandidate(data, w, h, imgEngine.bg96);
+        const itemMime: ImageFormatMime =
+          updated[i].file.type === 'image/jpeg' || /\.jpe?g$/i.test(updated[i].file.name)
+            ? 'image/jpeg'
+            : updated[i].file.type === 'image/webp' || /\.webp$/i.test(updated[i].file.name)
+            ? 'image/webp'
+            : exportMime;
+        const itemExt =
+          itemMime === 'image/png' ? 'png' : itemMime === 'image/webp' ? 'webp' : 'jpg';
         const { blob, url, outWidth, outHeight } = await imgEngine.exportCleanImage(
           data,
           w,
@@ -803,15 +828,19 @@ export default function App() {
             offsetY: det.offsetY,
             sizeScale: det.sizeScale,
             polarity: 'white',
+            mode: det.mode || 'gemini',
           },
-          exportMime,
-          exportScale
+          itemMime,
+          exportScale,
+          true,
+          false,
+          updated[i].file.size
         );
 
         const cleanName = sanitizeFileName(
           updated[i].file.name,
           'klearpix_hd',
-          ext
+          itemExt
         );
         updated[i] = {
           ...updated[i],
@@ -1749,7 +1778,7 @@ export default function App() {
                             <span className="text-xs font-semibold text-slate-600">
                               Quick Position Preset:
                             </span>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1763,7 +1792,22 @@ export default function App() {
                                 }
                                 className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-800 cursor-pointer"
                               >
-                                Gemini / Nano
+                                Gemini Star
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setImgTuner(
+                                    getAdaptiveImagePreset(
+                                      'ai_pill',
+                                      imgDimensions.width,
+                                      imgDimensions.height
+                                    )
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-xs font-semibold text-blue-700 border border-blue-200 cursor-pointer"
+                              >
+                                Flow "AI" Badge
                               </button>
                               <button
                                 type="button"
