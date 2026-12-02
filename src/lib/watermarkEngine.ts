@@ -8,6 +8,14 @@ export interface WatermarkBox {
   height: number;
 }
 
+export interface SecondaryWatermarkMark {
+  mode: 'gemini' | 'ai_pill';
+  x: number;
+  y: number;
+  size: number;
+  gain: number;
+}
+
 export interface TunerOptions {
   gain: number;
   offsetX: number;
@@ -15,6 +23,7 @@ export interface TunerOptions {
   sizeScale: number;
   polarity?: 'white' | 'dark';
   mode?: 'gemini' | 'veo' | 'nanonets' | 'ai_pill';
+  secondaryMark?: SecondaryWatermarkMark;
 }
 
 export interface DetectionResult {
@@ -27,6 +36,7 @@ export interface DetectionResult {
   sizeScale: number;
   gain: number;
   mode?: 'gemini' | 'veo' | 'nanonets' | 'ai_pill';
+  secondaryMark?: SecondaryWatermarkMark;
 }
 
 const ALPHA_THRESHOLD = 0.002;
@@ -68,11 +78,11 @@ export function removeWatermark(
       let gSum = 0;
       let bSum = 0;
 
-      // Left boundary
+      // Left boundary (4x horizontal priority so stars straddling horizontal/diagonal wall-floor edges never bleed vertically)
       for (let cl = c - 1; cl >= 0; cl--) {
         if (alphaMap[r * rw + cl] < 0.01) {
           const d = c - cl;
-          const w = 1 / (d * d);
+          const w = 4.0 / (d * d);
           const idx = ((y + r) * imgW + (x + cl)) * 4;
           rSum += data[idx] * w;
           gSum += data[idx + 1] * w;
@@ -81,11 +91,11 @@ export function removeWatermark(
           break;
         }
       }
-      // Right boundary
+      // Right boundary (4x horizontal priority)
       for (let cr = c + 1; cr < rw; cr++) {
         if (alphaMap[r * rw + cr] < 0.01) {
           const d = cr - c;
-          const w = 1 / (d * d);
+          const w = 4.0 / (d * d);
           const idx = ((y + r) * imgW + (x + cr)) * 4;
           rSum += data[idx] * w;
           gSum += data[idx + 1] * w;
@@ -933,6 +943,119 @@ export function evaluateCandidateMatch(
   return { score, variance: varL, estGain };
 }
 
+/**
+ * Evaluates a 4-pointed star candidate using Row-Wise Background Residual Correlation.
+ * Detects semi-transparent stars even when they straddle a high-contrast wall/floor edge
+ * (e.g. a 32-34px Gemini star placed above-left of a Flow "AI" pill badge).
+ */
+function evaluateRowResidualStarMatch(
+  imageData: ImageData,
+  width: number,
+  height: number,
+  bgImg: HTMLImageElement,
+  box: { x: number; y: number; size: number }
+): { score: number; estGain: number } {
+  const { x, y, size } = box;
+  if (x < 3 || y < 3 || x + size >= width - 3 || y + size >= height - 3 || size < 14) {
+    return { score: -1, estGain: 0.85 };
+  }
+  const { alphas } = getAlphaTemplateData(bgImg, size);
+  const data = imageData.data;
+
+  let sumR = 0;
+  let sumA = 0;
+  let sumR2 = 0;
+  let sumA2 = 0;
+  let sumRA = 0;
+  let n = 0;
+  let leftBetter = 0;
+  let rightBetter = 0;
+  let coreCnt = 0;
+  let coreResSum = 0;
+  let coreA = 0;
+  let coreDarkOutlier = 0;
+
+  for (let r = 0; r < size; r++) {
+    const py = y + r;
+    let lCol = 0;
+    while (lCol < size && alphas[r * size + lCol] < 0.015) lCol++;
+    if (lCol >= size) continue;
+    const lx = Math.max(0, x + lCol - 2);
+
+    let rCol = size - 1;
+    while (rCol >= 0 && alphas[r * size + rCol] < 0.015) rCol--;
+    const rx = Math.min(width - 1, x + rCol + 2);
+
+    const lIdx = (py * width + lx) * 4;
+    const rIdx = (py * width + rx) * 4;
+    const lumL =
+      0.299 * data[lIdx] + 0.587 * data[lIdx + 1] + 0.114 * data[lIdx + 2];
+    const lumR =
+      0.299 * data[rIdx] + 0.587 * data[rIdx + 1] + 0.114 * data[rIdx + 2];
+    const spanX = Math.max(1, rx - lx);
+
+    for (let c = 0; c < size; c++) {
+      const px = x + c;
+      const a = alphas[r * size + c];
+      const idx = (py * width + px) * 4;
+      const lum =
+        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+
+      const t = Math.max(0, Math.min(1, (px - lx) / spanX));
+      const bgLum = lumL * (1 - t) + lumR * t;
+      const res = lum - bgLum;
+
+      sumR += res;
+      sumA += a;
+      sumR2 += res * res;
+      sumA2 += a * a;
+      sumRA += res * a;
+      n++;
+
+      if (a >= 0.28) {
+        coreCnt++;
+        coreResSum += res;
+        coreA += a;
+        if (Math.abs(lumL - lumR) > 38) coreDarkOutlier++;
+        if (lum > lumL + 1.5) leftBetter++;
+        if (lum > lumR + 1.5) rightBetter++;
+      }
+    }
+  }
+
+  if (coreCnt < 4 || n === 0 || coreDarkOutlier > coreCnt * 0.25) {
+    return { score: -1, estGain: 0.85 };
+  }
+  const coreResMean = coreResSum / coreCnt;
+  if (
+    coreResMean < 2.4 ||
+    leftBetter < coreCnt * 0.65 ||
+    rightBetter < coreCnt * 0.65
+  ) {
+    return { score: 0, estGain: 0.85 };
+  }
+
+  const meanR = sumR / n;
+  const meanA = sumA / n;
+  const varR = Math.max(0, sumR2 / n - meanR * meanR);
+  const varA = Math.max(0, sumA2 / n - meanA * meanA);
+  if (varR < 0.4 || varA < 1e-5) {
+    return { score: 0, estGain: 0.85 };
+  }
+
+  const ncc = (sumRA / n - meanR * meanA) / Math.sqrt(varR * varA);
+  if (ncc < 0.34) {
+    return { score: 0, estGain: 0.85 };
+  }
+
+  const meanCoreA = coreA / coreCnt;
+  const estGain = Math.max(
+    0.55,
+    Math.min(1.25, coreResMean / (meanCoreA * 48))
+  );
+  return { score: ncc, estGain };
+}
+
 export function detectWatermarkCandidate(
   imageData: ImageData,
   width: number,
@@ -942,7 +1065,7 @@ export function detectWatermarkCandidate(
   const minDim = Math.min(width, height);
   const base = getWatermarkInfo(width, height);
 
-  // Stage 0: Check for Google Flow / Imagen "AI" rounded pill badge first
+  // Stage 0: Check for Google Flow / Imagen "AI" rounded pill badge
   const pillMatch = detectAiPillBadgeCandidate(imageData, width, height);
 
   // Stage 1: Full Bottom-Right Corner Multi-Scale Scan for 4-pointed Gemini / Nano Banana star
@@ -964,7 +1087,7 @@ export function detectWatermarkCandidate(
   const minMargin = Math.max(6, Math.round(minDim * 0.018));
   const maxMargin = Math.min(
     Math.min(width, height) - minSize - 4,
-    Math.max(80, Math.round(minDim * 0.15))
+    Math.max(96, Math.round(minDim * 0.22))
   );
   const marginStep = Math.max(2, Math.round(minDim * 0.007));
 
@@ -976,6 +1099,15 @@ export function detectWatermarkCandidate(
     estGain: number;
   } | null = null;
 
+  const overlapsPill = (tx: number, ty: number, s: number) => {
+    if (!pillMatch.found) return false;
+    const cx = tx + s * 0.5;
+    const cy = ty + s * 0.5;
+    const px = pillMatch.x + pillMatch.w * 0.5;
+    const py = pillMatch.y + pillMatch.h * 0.5;
+    return Math.abs(cx - px) < (s + pillMatch.w) * 0.45 && Math.abs(cy - py) < (s + pillMatch.h) * 0.45;
+  };
+
   for (const s of candidateSizes) {
     for (let m = minMargin; m <= maxMargin; m += marginStep) {
       const baseX = width - m - s;
@@ -984,6 +1116,7 @@ export function detectWatermarkCandidate(
         for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
           const tx = baseX + dx;
           const ty = baseY + dy;
+          if (overlapsPill(tx, ty, s)) continue;
           const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
             x: tx,
             y: ty,
@@ -996,6 +1129,44 @@ export function detectWatermarkCandidate(
               size: s,
               score: res.score,
               estGain: res.estGain,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 1B: If a Flow "AI" Pill Badge is found AND the standard star scan missed a star straddling
+  // a wall/floor edge (like in dual-watermarked Flow AI exports where a 30-36px star sits ~60-115px from corner),
+  // run the Row-Residual Star Scanner in the upper-left neighborhood of the pill badge!
+  if (pillMatch.found && (!best || best.score < 0.12)) {
+    const minStarSize = Math.max(24, Math.round(pillMatch.w * 1.1));
+    const maxStarSize = Math.min(maxSize, Math.round(pillMatch.w * 1.75));
+    for (const s of candidateSizes) {
+      if (s < minStarSize || s > maxStarSize) continue;
+      const searchX0 = Math.max(4, width - Math.round(minDim * 0.34));
+      const searchX1 = Math.min(width - s - 4, pillMatch.x);
+      const searchY0 = Math.max(4, height - Math.round(minDim * 0.34));
+      const searchY1 = Math.min(height - s - 4, pillMatch.y);
+      const step = Math.max(2, Math.round(minDim * 0.008));
+
+      for (let sy = searchY0; sy <= searchY1; sy += step) {
+        for (let sx = searchX0; sx <= searchX1; sx += step) {
+          if (overlapsPill(sx, sy, s)) continue;
+          const rMatch = evaluateRowResidualStarMatch(
+            imageData,
+            width,
+            height,
+            bgImg,
+            { x: sx, y: sy, size: s }
+          );
+          if (rMatch.score >= 0.34 && (!best || rMatch.score > best.score)) {
+            best = {
+              x: sx,
+              y: sy,
+              size: s,
+              score: rMatch.score,
+              estGain: rMatch.estGain,
             };
           }
         }
@@ -1018,6 +1189,7 @@ export function detectWatermarkCandidate(
         for (let dx = -fineRadius; dx <= fineRadius; dx++) {
           const tx = width - (width - best.x - best.size) - testSize + dx;
           const ty = height - (height - best.y - best.size) - testSize + dy;
+          if (overlapsPill(tx, ty, testSize)) continue;
           const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
             x: tx,
             y: ty,
@@ -1035,8 +1207,9 @@ export function detectWatermarkCandidate(
     }
   }
 
-  // Stage 3: Decide between Flow "AI" Pill Badge vs 4-Pointed Gemini Star
-  if (pillMatch.found && pillMatch.score >= Math.max(0.48, refScore * 0.92)) {
+  // Stage 3: Dual-Watermark Support — if BOTH Flow "AI" Pill Badge AND a 4-Pointed Gemini Star
+  // are present on the same image, lock onto BOTH so both are removed in one pass!
+  if (pillMatch.found) {
     const boxSize = pillMatch.w;
     const boxX = pillMatch.x;
     const boxY = Math.max(
@@ -1044,16 +1217,31 @@ export function detectWatermarkCandidate(
       pillMatch.y - Math.round((boxSize - pillMatch.h) * 0.5)
     );
     const exactScale = Number((boxSize / base.size).toFixed(4));
+
+    const hasSecondaryStar = refScore > 0.06;
+    const secondaryMark: SecondaryWatermarkMark | undefined = hasSecondaryStar
+      ? {
+          mode: 'gemini',
+          x: refX,
+          y: refY,
+          size: refSize,
+          gain: Number(refGain.toFixed(3)),
+        }
+      : undefined;
+
     return {
       matchFound: true,
-      score: Math.min(1.0, pillMatch.score),
+      score: Math.min(1.0, Math.max(pillMatch.score, refScore)),
       presetKey: 'ai_pill',
-      name: `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
+      name: hasSecondaryStar
+        ? `Dual Locked: Flow "AI" Badge + Gemini Star (${refSize}px)`
+        : `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
       offsetX: boxX - base.x,
       offsetY: boxY - base.y,
       sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
       gain: 1.0,
       mode: 'ai_pill',
+      secondaryMark,
     };
   }
 
@@ -1112,7 +1300,7 @@ export function detectVideoWatermarkCandidate(
   const minMargin = Math.max(6, Math.round(minDim * 0.018));
   const maxMargin = Math.min(
     Math.min(width, height) - minSize - 4,
-    Math.max(80, Math.round(minDim * 0.15))
+    Math.max(96, Math.round(minDim * 0.22))
   );
   const marginStep = Math.max(2, Math.round(minDim * 0.008));
 
@@ -1124,6 +1312,15 @@ export function detectVideoWatermarkCandidate(
     estGain: number;
   } | null = null;
 
+  const overlapsPill = (tx: number, ty: number, s: number) => {
+    if (!pillMatch.found) return false;
+    const cx = tx + s * 0.5;
+    const cy = ty + s * 0.5;
+    const px = pillMatch.x + pillMatch.w * 0.5;
+    const py = pillMatch.y + pillMatch.h * 0.5;
+    return Math.abs(cx - px) < (s + pillMatch.w) * 0.45 && Math.abs(cy - py) < (s + pillMatch.h) * 0.45;
+  };
+
   for (const s of candidateSizes) {
     for (let m = minMargin; m <= maxMargin; m += marginStep) {
       const baseX = width - m - s;
@@ -1132,6 +1329,7 @@ export function detectVideoWatermarkCandidate(
         for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
           const tx = baseX + dx;
           const ty = baseY + dy;
+          if (overlapsPill(tx, ty, s)) continue;
           const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
             x: tx,
             y: ty,
@@ -1165,6 +1363,7 @@ export function detectVideoWatermarkCandidate(
         for (let dx = -fineRadius; dx <= fineRadius; dx++) {
           const tx = width - (width - best.x - best.size) - testSize + dx;
           const ty = height - (height - best.y - best.size) - testSize + dy;
+          if (overlapsPill(tx, ty, testSize)) continue;
           const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
             x: tx,
             y: ty,
@@ -1182,7 +1381,7 @@ export function detectVideoWatermarkCandidate(
     }
   }
 
-  if (pillMatch.found && pillMatch.score >= Math.max(0.48, refScore * 0.92)) {
+  if (pillMatch.found) {
     const boxSize = pillMatch.w;
     const boxX = pillMatch.x;
     const boxY = Math.max(
@@ -1190,16 +1389,30 @@ export function detectVideoWatermarkCandidate(
       pillMatch.y - Math.round((boxSize - pillMatch.h) * 0.5)
     );
     const exactScale = Number((boxSize / veoBase.size).toFixed(4));
+    const hasSecondaryStar = refScore > 0.06;
+    const secondaryMark: SecondaryWatermarkMark | undefined = hasSecondaryStar
+      ? {
+          mode: 'gemini',
+          x: refX,
+          y: refY,
+          size: refSize,
+          gain: Number(refGain.toFixed(3)),
+        }
+      : undefined;
+
     return {
       matchFound: true,
-      score: Math.min(1.0, pillMatch.score),
+      score: Math.min(1.0, Math.max(pillMatch.score, refScore)),
       presetKey: 'ai_pill',
-      name: `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
+      name: hasSecondaryStar
+        ? `Dual Locked: Flow "AI" Badge + Star (${refSize}px)`
+        : `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
       offsetX: boxX - veoBase.x,
       offsetY: boxY - veoBase.y,
       sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
       gain: 1.0,
       mode: 'ai_pill',
+      secondaryMark,
     };
   }
 
@@ -1309,8 +1522,41 @@ export class WatermarkEngine {
     const ctx = baseCanvas.getContext('2d')!;
     ctx.putImageData(workingData, 0, 0);
 
-    // Unblend corner Gemini Star OR reconstruct Flow "AI" Pill Badge inside the corner ROI
+    // Unblend corner Gemini Star AND/OR reconstruct Flow "AI" Pill Badge inside the corner ROI
     if (removeWatermarkEnabled) {
+      // 1. If a secondary watermark was detected (e.g. Gemini Star alongside Flow "AI" Pill Badge), remove it first!
+      if (opts.secondaryMark) {
+        const sec = opts.secondaryMark;
+        const secTemplate = sec.size <= 56 ? this.bg48 : this.bg96;
+        const secOpts: Partial<TunerOptions> = {
+          mode: sec.mode,
+          gain: sec.gain,
+          offsetX: sec.x - base.x,
+          offsetY: sec.y - base.y,
+          sizeScale: Number((sec.size / base.size).toFixed(4)),
+          polarity: opts.polarity || 'white',
+        };
+        const { patch: secPatch, roi: secRoi } = cleanFrame(
+          secTemplate,
+          workingData,
+          width,
+          height,
+          base,
+          secOpts
+        );
+        ctx.putImageData(secPatch, secRoi.x, secRoi.y);
+        // Sync workingData so if primary & secondary ROIs slightly overlap, primary sees the cleaned pixels
+        for (let r = 0; r < secRoi.height; r++) {
+          const dstOff = ((secRoi.y + r) * width + secRoi.x) * 4;
+          const srcOff = r * secRoi.width * 4;
+          workingData.data.set(
+            secPatch.data.subarray(srcOff, srcOff + secRoi.width * 4),
+            dstOff
+          );
+        }
+      }
+
+      // 2. Remove primary watermark (Flow "AI" Pill Badge or primary Gemini Star)
       const templateImg = wm.size <= 56 ? this.bg48 : this.bg96;
       const { patch, roi } = cleanFrame(
         templateImg,
@@ -1878,6 +2124,37 @@ export class VideoWatermarkEngine {
     const alpha = buildAlpha(this.engine.bg96, roi, wm, gain);
     const region = { x: 0, y: 0, width: roi.width, height: roi.height };
 
+    // Optional Secondary Watermark ROI (when BOTH Flow "AI" Pill Badge and Gemini Star exist on the video)
+    const secMark = opts.secondaryMark;
+    const secWm: WatermarkBox | null = secMark
+      ? {
+          size: secMark.size,
+          x: secMark.x,
+          y: secMark.y,
+          width: secMark.size,
+          height: secMark.size,
+        }
+      : null;
+    const secRoi = secWm ? getRoi(srcWidth, srcHeight, secWm) : null;
+    const secAlpha =
+      secWm && secRoi && secMark
+        ? buildAlpha(
+            secMark.size <= 56 ? this.engine.bg48 : this.engine.bg96,
+            secRoi,
+            secWm,
+            secMark.gain
+          )
+        : null;
+    const secCanvas = secRoi
+      ? Object.assign(document.createElement('canvas'), {
+          width: secRoi.width,
+          height: secRoi.height,
+        })
+      : null;
+    const secCtx = secCanvas
+      ? secCanvas.getContext('2d', { willReadFrequently: true })!
+      : null;
+
     // Small ROI Patch Canvas (CPU readback ONLY on the tiny corner watermark box!)
     const roiCanvas = Object.assign(document.createElement('canvas'), {
       width: roi.width,
@@ -1963,8 +2240,31 @@ export class VideoWatermarkEngine {
       sample.draw(srcCtx, 0, 0, srcWidth, srcHeight);
       sample.close();
 
-      // 2. Unblend watermark ONLY inside the tiny corner ROI (every other pixel of the frame is 100% untouched!)
+      // 2. Unblend watermark(s) ONLY inside the tiny corner ROI(s) (every other pixel of the frame is 100% untouched!)
       if (removeWatermarkEnabled) {
+        if (secRoi && secCtx && secCanvas && secAlpha) {
+          secCtx.drawImage(
+            srcCanvas,
+            secRoi.x,
+            secRoi.y,
+            secRoi.width,
+            secRoi.height,
+            0,
+            0,
+            secRoi.width,
+            secRoi.height
+          );
+          const secPx = secCtx.getImageData(0, 0, secRoi.width, secRoi.height);
+          removeWatermark(
+            secPx,
+            secAlpha,
+            { x: 0, y: 0, width: secRoi.width, height: secRoi.height },
+            { alphaGain: 1, logoValue }
+          );
+          secCtx.putImageData(secPx, 0, 0);
+          srcCtx.drawImage(secCanvas, secRoi.x, secRoi.y);
+        }
+
         roiCtx.drawImage(
           srcCanvas,
           roi.x,
