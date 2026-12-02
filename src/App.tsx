@@ -403,6 +403,7 @@ export default function App() {
           sizeScale: det.sizeScale,
           polarity: 'white',
           mode: det.mode || 'gemini',
+          secondaryMark: det.secondaryMark,
         });
       }
     },
@@ -589,6 +590,7 @@ export default function App() {
                 : det.presetKey === 'sparkle'
                 ? 'gemini'
                 : 'veo',
+            secondaryMark: det.secondaryMark,
           });
         }
       } catch (err) {
@@ -688,6 +690,7 @@ export default function App() {
             sizeScale: det.sizeScale,
             polarity: 'white',
             mode: det.mode || 'gemini',
+            secondaryMark: det.secondaryMark,
           };
           setImgTuner(activeOpts);
         }
@@ -829,6 +832,7 @@ export default function App() {
             sizeScale: det.sizeScale,
             polarity: 'white',
             mode: det.mode || 'gemini',
+            secondaryMark: det.secondaryMark,
           },
           itemMime,
           exportScale,
