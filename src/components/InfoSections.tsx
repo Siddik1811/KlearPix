@@ -65,10 +65,10 @@ export const InfoSections: React.FC<InfoSectionsProps> = ({
                   01. Single Photo Cleaner
                 </p>
                 <h3 className="mt-1 font-display font-bold text-base text-slate-900">
-                  100% Lossless Image Watermark Remover
+                  100% Lossless Star & Flow "AI" Badge Remover
                 </h3>
                 <p className="mt-2 text-xs text-slate-600 leading-relaxed">
-                  Removes Gemini, Imagen 3, Nano Banana, and Nanonets corner logos by reversing the transparency math—recovering the exact original pixels underneath.
+                  Automatically detects and removes both the Gemini 4-point sparkle star and the Google Flow rounded "AI" pill badge while preserving your exact original resolution and file size (MB).
                 </p>
               </div>
               <button
@@ -519,6 +519,5 @@ export const InfoSections: React.FC<InfoSectionsProps> = ({
         </div>
       )}
     </>
-    
   );
 };
