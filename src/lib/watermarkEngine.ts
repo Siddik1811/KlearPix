@@ -24,6 +24,7 @@ export interface TunerOptions {
   polarity?: 'white' | 'dark';
   mode?: 'gemini' | 'veo' | 'nanonets' | 'ai_pill';
   secondaryMark?: SecondaryWatermarkMark;
+  manualOverride?: boolean;
 }
 
 export interface DetectionResult {
@@ -40,7 +41,6 @@ export interface DetectionResult {
 }
 
 const ALPHA_THRESHOLD = 0.002;
-const MAX_ALPHA = 0.99;
 
 export function calculateAlphaMap(bgCaptureImageData: ImageData): Float32Array {
   const { width, height, data } = bgCaptureImageData;
@@ -67,9 +67,33 @@ export function removeWatermark(
   const imgW = imageData.width;
   const data = imageData.data;
 
+  // 0. Build a 2-pixel dilated effective mask (effMask) around alphaMap so H.264 8x8 DCT
+  // macroblock ringing and 4:2:0 chroma subsampling bleed right outside the star edges
+  // are never skipped and never contaminate the clean background estimator.
+  const effMask = new Float32Array(rw * rh);
+  for (let r = 0; r < rh; r++) {
+    for (let c = 0; c < rw; c++) {
+      let maxA = alphaMap[r * rw + c];
+      for (let dr = -2; dr <= 2; dr++) {
+        const nr = r + dr;
+        if (nr < 0 || nr >= rh) continue;
+        for (let dc = -2; dc <= 2; dc++) {
+          const nc = c + dc;
+          if (nc < 0 || nc >= rw) continue;
+          const dist = Math.abs(dr) + Math.abs(dc);
+          const decay = dist === 0 ? 1.0 : dist === 1 ? 0.55 : dist === 2 ? 0.30 : 0.15;
+          const v = alphaMap[nr * rw + nc] * decay;
+          if (v > maxA) maxA = v;
+        }
+      }
+      effMask[r * rw + c] = maxA;
+    }
+  }
+
   // 1. Directional Clean-Boundary Background Estimator (bgEst):
-  // For every pixel (r, c) in the ROI, interpolate the local background RGB from the nearest
-  // unwatermarked pixels (alphaMap < 0.01) to the Left, Right, Top, and Bottom.
+  // For every pixel (r, c) in the ROI, interpolate the local background RGB from clean
+  // unwatermarked pixels (effMask < 0.006), stepping 2-3 pixels further out into clean
+  // background so H.264 / JPEG compression halos never leak into bgEst.
   const bgEst = new Float32Array(rw * rh * 3);
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
@@ -78,54 +102,66 @@ export function removeWatermark(
       let gSum = 0;
       let bSum = 0;
 
-      // Left boundary (4x horizontal priority so stars straddling horizontal/diagonal wall-floor edges never bleed vertically)
+      // Left boundary (4x horizontal priority so stars straddling horizontal/diagonal edges stay sharp)
       for (let cl = c - 1; cl >= 0; cl--) {
-        if (alphaMap[r * rw + cl] < 0.01) {
-          const d = c - cl;
+        if (effMask[r * rw + cl] < 0.006) {
+          const c1 = Math.max(0, cl - 2);
+          const c2 = Math.max(0, cl - 3);
+          const d = c - c1;
           const w = 4.0 / (d * d);
-          const idx = ((y + r) * imgW + (x + cl)) * 4;
-          rSum += data[idx] * w;
-          gSum += data[idx + 1] * w;
-          bSum += data[idx + 2] * w;
+          const idx1 = ((y + r) * imgW + (x + c1)) * 4;
+          const idx2 = ((y + r) * imgW + (x + c2)) * 4;
+          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
+          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
+          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
           wSum += w;
           break;
         }
       }
       // Right boundary (4x horizontal priority)
       for (let cr = c + 1; cr < rw; cr++) {
-        if (alphaMap[r * rw + cr] < 0.01) {
-          const d = cr - c;
+        if (effMask[r * rw + cr] < 0.006) {
+          const c1 = Math.min(rw - 1, cr + 2);
+          const c2 = Math.min(rw - 1, cr + 3);
+          const d = c1 - c;
           const w = 4.0 / (d * d);
-          const idx = ((y + r) * imgW + (x + cr)) * 4;
-          rSum += data[idx] * w;
-          gSum += data[idx + 1] * w;
-          bSum += data[idx + 2] * w;
+          const idx1 = ((y + r) * imgW + (x + c1)) * 4;
+          const idx2 = ((y + r) * imgW + (x + c2)) * 4;
+          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
+          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
+          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
           wSum += w;
           break;
         }
       }
       // Top boundary
       for (let ru = r - 1; ru >= 0; ru--) {
-        if (alphaMap[ru * rw + c] < 0.01) {
-          const d = r - ru;
-          const w = 1 / (d * d);
-          const idx = ((y + ru) * imgW + (x + c)) * 4;
-          rSum += data[idx] * w;
-          gSum += data[idx + 1] * w;
-          bSum += data[idx + 2] * w;
+        if (effMask[ru * rw + c] < 0.006) {
+          const r1 = Math.max(0, ru - 2);
+          const r2 = Math.max(0, ru - 3);
+          const d = r - r1;
+          const w = 1.0 / (d * d);
+          const idx1 = ((y + r1) * imgW + (x + c)) * 4;
+          const idx2 = ((y + r2) * imgW + (x + c)) * 4;
+          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
+          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
+          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
           wSum += w;
           break;
         }
       }
       // Bottom boundary
       for (let rd = r + 1; rd < rh; rd++) {
-        if (alphaMap[rd * rw + c] < 0.01) {
-          const d = rd - r;
-          const w = 1 / (d * d);
-          const idx = ((y + rd) * imgW + (x + c)) * 4;
-          rSum += data[idx] * w;
-          gSum += data[idx + 1] * w;
-          bSum += data[idx + 2] * w;
+        if (effMask[rd * rw + c] < 0.006) {
+          const r1 = Math.min(rh - 1, rd + 2);
+          const r2 = Math.min(rh - 1, rd + 3);
+          const d = r1 - r;
+          const w = 1.0 / (d * d);
+          const idx1 = ((y + r1) * imgW + (x + c)) * 4;
+          const idx2 = ((y + r2) * imgW + (x + c)) * 4;
+          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
+          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
+          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
           wSum += w;
           break;
         }
@@ -152,7 +188,7 @@ export function removeWatermark(
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
       const a = alphaMap[r * rw + c] * userGain;
-      if (a < 0.06) continue;
+      if (a < 0.05) continue;
       const bi = (r * rw + c) * 3;
       const bgLum =
         0.299 * bgEst[bi] + 0.587 * bgEst[bi + 1] + 0.114 * bgEst[bi + 2];
@@ -171,46 +207,58 @@ export function removeWatermark(
   }
 
   const optScale = sumDen > 0 ? sumNum / sumDen : 0;
-  // If optScale <= 0.05, there is NO bright watermark at this location — do NOT subtract
+  // If optScale <= 0.04, there is NO bright watermark at this location — do NOT subtract
   // white from dark pixels (prevents stamping a black star on non-watermarked areas!).
-  if (optScale <= 0.05) {
+  if (optScale <= 0.04) {
     return;
   }
 
-  const clampedScale = Math.max(0.25, Math.min(1.65, optScale));
+  const clampedScale = Math.max(0.25, Math.min(1.85, optScale));
 
-  // 3. Inverse Alpha Unblending + Edge-Rim Stabilization + Local Floor Clamp:
+  // 3. Inverse Alpha Unblending + H.264 Dilated Rim Suppression + Zero-Ghost Clamp:
   for (let row = 0; row < rh; row++) {
     for (let col = 0; col < rw; col++) {
       const alphaIdx = row * rw + col;
       const aBase = alphaMap[alphaIdx] * userGain;
-      if (aBase < ALPHA_THRESHOLD) continue;
+      const eBase = effMask[alphaIdx] * userGain;
+      if (eBase < ALPHA_THRESHOLD) continue;
 
-      const alpha = Math.min(aBase * clampedScale, 0.95);
+      const alpha = Math.min(aBase * clampedScale, 0.96);
       const imgIdx = ((y + row) * imgW + (x + col)) * 4;
       const bi = alphaIdx * 3;
 
-      // Normalized relative alpha (0..1 across the star peak) for smooth rim suppression
-      const normA = Math.min(1, aBase / 0.45);
-      const blend = Math.min(0.55, Math.pow(normA, 0.35) * 0.55);
+      // Normalized relative alpha (0..1 across the star peak) for smooth rim + core stabilization
+      const normA = Math.min(1, Math.max(aBase, eBase * 0.65) / 0.38);
+      const blend = Math.min(0.78, Math.pow(normA, 0.35) * 0.78);
+
+      // Subtle deterministic micro-dither (+/-0.5 LSB) so smooth regions never look flat
+      const hash = (((x + col) * 374761393 + (y + row) * 668265263) ^ 0x5bf03635) >>> 0;
+      const dither = ((hash & 3) - 1.5) * 0.35;
 
       for (let c = 0; c < 3; c++) {
         const watermarked = data[imgIdx + c];
-        const bVal = bgEst[bi + c];
-        let restored = (watermarked - alpha * logoValue) / (1.0 - alpha);
+        const bVal = bgEst[bi + c] + dither;
+        let restored =
+          alpha > 0.001
+            ? (watermarked - alpha * logoValue) / (1.0 - alpha)
+            : watermarked;
 
-        // Smoothly suppress any 1px JPEG/resampling rim using directional background estimate
+        // Smoothly suppress any H.264 / JPEG resampling rim using clean directional background estimate
         restored = restored * (1 - blend) + bVal * blend;
 
-        // Hard floor & ceiling clamp so it NEVER creates a black star or bright halo
+        // Zero-Ghost & Anti-Black-Star Clamp:
+        // For a white star (logoValue >= 128), any remaining brightness above bVal inside the star or its
+        // 2px H.264 halo is residual star ghosting — clamp ceiling to bVal + tiny tolerance, and floor to bVal - tiny tolerance.
         if (logoValue >= 128) {
-          const minSafe = Math.min(watermarked, bVal * 0.85);
-          const maxSafe = Math.max(watermarked, bVal * 1.15);
-          restored = Math.max(minSafe, Math.min(maxSafe, restored));
+          const haloWeight = Math.min(1, eBase / 0.025);
+          const maxAllowed = watermarked * (1 - haloWeight) + (bVal + 1.5) * haloWeight;
+          const minAllowed = Math.min(watermarked, bVal - 1.5);
+          restored = Math.max(minAllowed, Math.min(maxAllowed, restored));
         } else {
-          const minSafe = Math.min(watermarked, bVal * 0.85);
-          const maxSafe = Math.max(watermarked, bVal * 1.15);
-          restored = Math.max(minSafe, Math.min(maxSafe, restored));
+          const haloWeight = Math.min(1, eBase / 0.025);
+          const minAllowed = watermarked * (1 - haloWeight) + (bVal - 1.5) * haloWeight;
+          const maxAllowed = Math.max(watermarked, bVal + 1.5);
+          restored = Math.max(minAllowed, Math.min(maxAllowed, restored));
         }
 
         data[imgIdx + c] = Math.max(0, Math.min(255, Math.round(restored)));
@@ -756,31 +804,62 @@ export function getAdaptiveVideoPreset(
   width = 720,
   height = 720
 ): TunerOptions {
+  const minDim = Math.min(width, height || width);
+  const veoBase = getVeoWatermarkInfo(width, height);
+
   if (presetKey === 'corner') {
-    return { gain: 0.85, offsetX: 0, offsetY: 0, sizeScale: 1.0, polarity: 'white' };
-  }
-  if (presetKey === 'sparkle') {
-    const minDim = Math.min(width, height || width);
-    const m = Math.max(12, Math.round(64 * (minDim / 1536)));
-    const s = Math.max(20, Math.round(96 * (minDim / 1536)));
-    const veoBase = getVeoWatermarkInfo(width, height);
     return {
-      gain: 0.85,
-      offsetX: Math.max(0, width - m - s) - veoBase.x,
-      offsetY: Math.max(0, height - m - s) - veoBase.y,
-      sizeScale: Number((s / veoBase.size).toFixed(4)),
+      gain: 0.9,
+      offsetX: 0,
+      offsetY: 0,
+      sizeScale: 1.0,
       polarity: 'white',
+      mode: 'veo',
+      manualOverride: true,
     };
   }
-  const minDim = Math.min(width, height || width);
+  if (presetKey === 'ai_pill') {
+    const pillW = Math.max(18, Math.round(24 * (minDim / 335)));
+    const pillH = Math.max(12, Math.round(pillW * 0.71));
+    const marginX = Math.max(10, Math.round(19 * (minDim / 335)));
+    const marginY = Math.max(10, Math.round(19 * (minDim / 335)));
+    const targetX = Math.max(0, width - marginX - pillW);
+    const targetY = Math.max(
+      0,
+      height - marginY - pillH - Math.round((pillW - pillH) * 0.5)
+    );
+    return {
+      gain: 1.0,
+      offsetX: targetX - veoBase.x,
+      offsetY: targetY - veoBase.y,
+      sizeScale: Number((pillW / veoBase.size).toFixed(4)),
+      polarity: 'white',
+      mode: 'ai_pill',
+      manualOverride: true,
+    };
+  }
+  if (presetKey === 'sparkle') {
+    const geminiBase = getWatermarkInfo(width, height);
+    return {
+      gain: 0.9,
+      offsetX: geminiBase.x - veoBase.x,
+      offsetY: geminiBase.y - veoBase.y,
+      sizeScale: Number((geminiBase.size / veoBase.size).toFixed(4)),
+      polarity: 'white',
+      mode: 'veo',
+      manualOverride: true,
+    };
+  }
   const scaleRatio = Math.max(0.3, Math.min(1.5, minDim / 720));
   const adaptiveOffset = Math.round(-24 * scaleRatio);
   return {
-    gain: 0.85,
+    gain: 0.9,
     offsetX: adaptiveOffset,
     offsetY: adaptiveOffset,
     sizeScale: 1.0,
     polarity: 'white',
+    mode: 'veo',
+    manualOverride: true,
   };
 }
 
@@ -906,15 +985,15 @@ export function evaluateCandidateMatch(
   }
 
   // Condition 2: 4-Quadrant Prominence — star core must be brighter than the surrounding
-  // corner quadrants (prevents diagonal handrails or bright edges from triggering false matches!)
+  // corner quadrants (or at least 3 of 4 quadrants when the star touches a bright edge on one side).
   let validQuads = 0;
   for (let q = 0; q < 4; q++) {
     const qMean = qN[q] > 0 ? qSum[q] / qN[q] : meanOut;
-    if (meanCore > qMean + 2.0 || qMean > 246) {
+    if (meanCore > qMean + 1.8 || qMean > 244) {
       validQuads++;
     }
   }
-  if (validQuads < 4) {
+  if (validQuads < 3 || (validQuads === 3 && deltaCore < 3.2)) {
     return { score: 0, variance: 0, estGain: 0.85 };
   }
 
@@ -929,16 +1008,17 @@ export function evaluateCandidateMatch(
 
   const covLA = sumLA / n - meanL * meanA;
   const ncc = covLA / Math.sqrt(varL * varA);
-  if (ncc <= 0.14) {
+  const minNcc = validQuads === 4 ? 0.14 : 0.25;
+  if (ncc <= minNcc) {
     return { score: 0, variance: varL, estGain: 0.85 };
   }
 
   const meanCoreA = sumCoreA / nCore;
   const estGain = Math.max(
-    0.45,
-    Math.min(1.25, deltaCore / (meanCoreA * Math.max(18, 255 - meanOut)))
+    0.55,
+    Math.min(1.30, deltaCore / (meanCoreA * Math.max(18, 255 - meanOut)))
   );
-  const score = ncc * Math.min(1.6, deltaCore / 10.0);
+  const score = ncc * Math.min(1.6, deltaCore / 10.0) * (validQuads === 4 ? 1.0 : 0.88);
 
   return { score, variance: varL, estGain };
 }
@@ -1050,8 +1130,8 @@ function evaluateRowResidualStarMatch(
 
   const meanCoreA = coreA / coreCnt;
   const estGain = Math.max(
-    0.55,
-    Math.min(1.25, coreResMean / (meanCoreA * 48))
+    0.65,
+    Math.min(1.30, coreResMean / (meanCoreA * 48))
   );
   return { score: ncc, estGain };
 }
@@ -1064,32 +1144,35 @@ export function detectWatermarkCandidate(
 ): DetectionResult {
   const minDim = Math.min(width, height);
   const base = getWatermarkInfo(width, height);
+  const veoBase = getVeoWatermarkInfo(width, height);
 
   // Stage 0: Check for Google Flow / Imagen "AI" rounded pill badge
   const pillMatch = detectAiPillBadgeCandidate(imageData, width, height);
 
-  // Stage 1: Full Bottom-Right Corner Multi-Scale Scan for 4-pointed Gemini / Nano Banana star
-  const minSize = Math.max(16, Math.floor((minDim * 0.036) / 2) * 2);
+  // Stage 1: Full 2D Bottom-Right Corner Multi-Scale Grid Scan for 4-pointed Gemini / Nano Banana star
+  const minSize = Math.max(16, Math.floor((minDim * 0.024) / 2) * 2);
   const maxSize = Math.min(
     Math.min(width, height) - 12,
-    Math.max(96, Math.ceil((minDim * 0.115) / 2) * 2)
+    Math.max(96, Math.ceil((minDim * 0.12) / 2) * 2)
   );
   const sizeStep = minDim > 900 ? 4 : 2;
   const candidateSizes = new Set<number>();
   for (let s = minSize; s <= maxSize; s += sizeStep) {
     candidateSizes.add(s);
   }
+  if (32 >= minSize && 32 <= maxSize) candidateSizes.add(32);
   if (48 >= minSize && 48 <= maxSize) candidateSizes.add(48);
   if (64 >= minSize && 64 <= maxSize) candidateSizes.add(64);
   if (96 >= minSize && 96 <= maxSize) candidateSizes.add(96);
   candidateSizes.add(base.size);
+  candidateSizes.add(veoBase.size);
 
-  const minMargin = Math.max(6, Math.round(minDim * 0.018));
+  const minMargin = Math.max(6, Math.round(minDim * 0.01));
   const maxMargin = Math.min(
     Math.min(width, height) - minSize - 4,
-    Math.max(96, Math.round(minDim * 0.22))
+    Math.max(96, Math.round(minDim * 0.24))
   );
-  const marginStep = Math.max(2, Math.round(minDim * 0.007));
+  const marginStep = Math.max(2, Math.round(minDim * 0.008));
 
   let best: {
     x: number;
@@ -1108,46 +1191,52 @@ export function detectWatermarkCandidate(
     return Math.abs(cx - px) < (s + pillMatch.w) * 0.45 && Math.abs(cy - py) < (s + pillMatch.h) * 0.45;
   };
 
+  // Search full 2D (mx, my) corner grid so stars with asymmetric horizontal/vertical margins are always found!
   for (const s of candidateSizes) {
-    for (let m = minMargin; m <= maxMargin; m += marginStep) {
-      const baseX = width - m - s;
-      const baseY = height - m - s;
-      for (let dy = -marginStep; dy <= marginStep; dy += marginStep) {
-        for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
-          const tx = baseX + dx;
-          const ty = baseY + dy;
-          if (overlapsPill(tx, ty, s)) continue;
-          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+    for (let my = minMargin; my <= maxMargin; my += marginStep) {
+      const ty = height - my - s;
+      if (ty < 2) continue;
+      for (let mx = minMargin; mx <= maxMargin; mx += marginStep) {
+        const tx = width - mx - s;
+        if (tx < 2) continue;
+        if (overlapsPill(tx, ty, s)) continue;
+        const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+          x: tx,
+          y: ty,
+          size: s,
+        });
+        if (!best || res.score > best.score) {
+          best = {
             x: tx,
             y: ty,
             size: s,
-          });
-          if (!best || res.score > best.score) {
-            best = {
-              x: tx,
-              y: ty,
-              size: s,
-              score: res.score,
-              estGain: res.estGain,
-            };
-          }
+            score: res.score,
+            estGain: res.estGain,
+          };
         }
       }
     }
   }
 
-  // Stage 1B: If a Flow "AI" Pill Badge is found AND the standard star scan missed a star straddling
-  // a wall/floor edge (like in dual-watermarked Flow AI exports where a 30-36px star sits ~60-115px from corner),
-  // run the Row-Residual Star Scanner in the upper-left neighborhood of the pill badge!
-  if (pillMatch.found && (!best || best.score < 0.12)) {
-    const minStarSize = Math.max(24, Math.round(pillMatch.w * 1.1));
-    const maxStarSize = Math.min(maxSize, Math.round(pillMatch.w * 1.75));
+  // Stage 1B: If standard star scan missed a star straddling a high-contrast wall/floor edge,
+  // run the Row-Residual Star Scanner across the bottom-right region!
+  if (!best || best.score < 0.12) {
+    const minStarSize = pillMatch.found
+      ? Math.max(22, Math.round(pillMatch.w * 1.1))
+      : minSize;
+    const maxStarSize = pillMatch.found
+      ? Math.min(maxSize, Math.round(pillMatch.w * 1.75))
+      : maxSize;
     for (const s of candidateSizes) {
       if (s < minStarSize || s > maxStarSize) continue;
       const searchX0 = Math.max(4, width - Math.round(minDim * 0.34));
-      const searchX1 = Math.min(width - s - 4, pillMatch.x);
+      const searchX1 = pillMatch.found
+        ? Math.min(width - s - 4, pillMatch.x)
+        : width - s - 4;
       const searchY0 = Math.max(4, height - Math.round(minDim * 0.34));
-      const searchY1 = Math.min(height - s - 4, pillMatch.y);
+      const searchY1 = pillMatch.found
+        ? Math.min(height - s - 4, pillMatch.y)
+        : height - s - 4;
       const step = Math.max(2, Math.round(minDim * 0.008));
 
       for (let sy = searchY0; sy <= searchY1; sy += step) {
@@ -1269,7 +1358,7 @@ export function detectWatermarkCandidate(
     offsetX: 0,
     offsetY: 0,
     sizeScale: 1.0,
-    gain: 0.85,
+    gain: 0.9,
     mode: 'gemini',
   };
 }
@@ -1282,25 +1371,31 @@ export function detectVideoWatermarkCandidate(
 ): DetectionResult {
   const minDim = Math.min(width, height);
   const veoBase = getVeoWatermarkInfo(width, height);
+  const geminiBase = getWatermarkInfo(width, height);
 
   const pillMatch = detectAiPillBadgeCandidate(imageData, width, height);
 
-  const minSize = Math.max(18, Math.floor((minDim * 0.036) / 2) * 2);
+  const minSize = Math.max(16, Math.floor((minDim * 0.024) / 2) * 2);
   const maxSize = Math.min(
     Math.min(width, height) - 12,
-    Math.max(96, Math.ceil((minDim * 0.115) / 2) * 2)
+    Math.max(96, Math.ceil((minDim * 0.125) / 2) * 2)
   );
   const sizeStep = minDim > 900 ? 4 : 2;
   const candidateSizes = new Set<number>();
   for (let s = minSize; s <= maxSize; s += sizeStep) {
     candidateSizes.add(s);
   }
+  if (32 >= minSize && 32 <= maxSize) candidateSizes.add(32);
+  if (48 >= minSize && 48 <= maxSize) candidateSizes.add(48);
+  if (64 >= minSize && 64 <= maxSize) candidateSizes.add(64);
+  if (96 >= minSize && 96 <= maxSize) candidateSizes.add(96);
   candidateSizes.add(veoBase.size);
+  candidateSizes.add(geminiBase.size);
 
-  const minMargin = Math.max(6, Math.round(minDim * 0.018));
+  const minMargin = Math.max(6, Math.round(minDim * 0.01));
   const maxMargin = Math.min(
     Math.min(width, height) - minSize - 4,
-    Math.max(96, Math.round(minDim * 0.22))
+    Math.max(96, Math.round(minDim * 0.24))
   );
   const marginStep = Math.max(2, Math.round(minDim * 0.008));
 
@@ -1321,27 +1416,70 @@ export function detectVideoWatermarkCandidate(
     return Math.abs(cx - px) < (s + pillMatch.w) * 0.45 && Math.abs(cy - py) < (s + pillMatch.h) * 0.45;
   };
 
+  // Full 2D (mx, my) corner grid scan so stars at ANY horizontal/vertical margin combination are detected!
   for (const s of candidateSizes) {
-    for (let m = minMargin; m <= maxMargin; m += marginStep) {
-      const baseX = width - m - s;
-      const baseY = height - m - s;
-      for (let dy = -marginStep; dy <= marginStep; dy += marginStep) {
-        for (let dx = -marginStep; dx <= marginStep; dx += marginStep) {
-          const tx = baseX + dx;
-          const ty = baseY + dy;
-          if (overlapsPill(tx, ty, s)) continue;
-          const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+    for (let my = minMargin; my <= maxMargin; my += marginStep) {
+      const ty = height - my - s;
+      if (ty < 2) continue;
+      for (let mx = minMargin; mx <= maxMargin; mx += marginStep) {
+        const tx = width - mx - s;
+        if (tx < 2) continue;
+        if (overlapsPill(tx, ty, s)) continue;
+        const res = evaluateCandidateMatch(imageData, width, height, bgImg, {
+          x: tx,
+          y: ty,
+          size: s,
+        });
+        if (!best || res.score > best.score) {
+          best = {
             x: tx,
             y: ty,
             size: s,
-          });
-          if (!best || res.score > best.score) {
+            score: res.score,
+            estGain: res.estGain,
+          };
+        }
+      }
+    }
+  }
+
+  // Stage 1B: Row-Residual Star Scanner for video frames where the corner star straddles a high-contrast scene edge
+  if (!best || best.score < 0.12) {
+    const minStarSize = pillMatch.found
+      ? Math.max(22, Math.round(pillMatch.w * 1.1))
+      : minSize;
+    const maxStarSize = pillMatch.found
+      ? Math.min(maxSize, Math.round(pillMatch.w * 1.75))
+      : maxSize;
+    for (const s of candidateSizes) {
+      if (s < minStarSize || s > maxStarSize) continue;
+      const searchX0 = Math.max(4, width - Math.round(minDim * 0.34));
+      const searchX1 = pillMatch.found
+        ? Math.min(width - s - 4, pillMatch.x)
+        : width - s - 4;
+      const searchY0 = Math.max(4, height - Math.round(minDim * 0.34));
+      const searchY1 = pillMatch.found
+        ? Math.min(height - s - 4, pillMatch.y)
+        : height - s - 4;
+      const step = Math.max(2, Math.round(minDim * 0.008));
+
+      for (let sy = searchY0; sy <= searchY1; sy += step) {
+        for (let sx = searchX0; sx <= searchX1; sx += step) {
+          if (overlapsPill(sx, sy, s)) continue;
+          const rMatch = evaluateRowResidualStarMatch(
+            imageData,
+            width,
+            height,
+            bgImg,
+            { x: sx, y: sy, size: s }
+          );
+          if (rMatch.score >= 0.34 && (!best || rMatch.score > best.score)) {
             best = {
-              x: tx,
-              y: ty,
+              x: sx,
+              y: sy,
               size: s,
-              score: res.score,
-              estGain: res.estGain,
+              score: rMatch.score,
+              estGain: rMatch.estGain,
             };
           }
         }
@@ -1349,16 +1487,16 @@ export function detectVideoWatermarkCandidate(
     }
   }
 
-  let refX = best ? best.x : veoBase.x;
-  let refY = best ? best.y : veoBase.y;
-  let refSize = best ? best.size : veoBase.size;
+  let refX = best ? best.x : geminiBase.x;
+  let refY = best ? best.y : geminiBase.y;
+  let refSize = best ? best.size : geminiBase.size;
   let refScore = best ? best.score : 0;
-  let refGain = best ? best.estGain : 0.85;
+  let refGain = best ? best.estGain : 0.9;
 
   if (best && best.score > 0.06) {
     const fineRadius = Math.max(4, marginStep);
-    for (let ds = -2; ds <= 2; ds++) {
-      const testSize = Math.max(16, best.size + ds);
+    for (let ds = -3; ds <= 3; ds++) {
+      const testSize = Math.max(14, best.size + ds);
       for (let dy = -fineRadius; dy <= fineRadius; dy++) {
         for (let dx = -fineRadius; dx <= fineRadius; dx++) {
           const tx = width - (width - best.x - best.size) - testSize + dx;
@@ -1381,7 +1519,7 @@ export function detectVideoWatermarkCandidate(
     }
   }
 
-  if (pillMatch.found) {
+  if (pillMatch.found && pillMatch.score >= 0.54) {
     const boxSize = pillMatch.w;
     const boxX = pillMatch.x;
     const boxY = Math.max(
@@ -1422,25 +1560,34 @@ export function detectVideoWatermarkCandidate(
       matchFound: true,
       score: Math.min(1.0, refScore),
       presetKey: 'veo',
-      name: `Gemini Omni & Google Flow (${refSize}px Locked)`,
+      name: `Gemini & Google Flow Star (${refSize}px Locked)`,
       offsetX: refX - veoBase.x,
       offsetY: refY - veoBase.y,
-      sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
+      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
       gain: Number(refGain.toFixed(3)),
       mode: 'veo',
     };
   }
 
+  // Fallback when sample frame is blank/bright: guard BOTH standard Gemini/Flow star AND standard Veo star!
+  const defaultScale = Number((geminiBase.size / veoBase.size).toFixed(4));
   return {
     matchFound: false,
     score: 0,
-    presetKey: 'veo',
-    name: 'Gemini Omni & Google Flow (Standard)',
-    offsetX: 0,
-    offsetY: 0,
-    sizeScale: 1.0,
-    gain: 0.85,
+    presetKey: 'sparkle',
+    name: 'Gemini & Flow AI Star (Dual-Safe Mode)',
+    offsetX: geminiBase.x - veoBase.x,
+    offsetY: geminiBase.y - veoBase.y,
+    sizeScale: Math.max(0.35, Math.min(2.8, defaultScale)),
+    gain: 0.9,
     mode: 'veo',
+    secondaryMark: {
+      mode: 'gemini',
+      x: veoBase.x,
+      y: veoBase.y,
+      size: veoBase.size,
+      gain: 0.9,
+    },
   };
 }
 
@@ -2006,9 +2153,11 @@ export class VideoWatermarkEngine {
     opts: Partial<TunerOptions> = {}
   ) {
     const base = getVeoWatermarkInfo(width, height);
-    return cleanFrame(this.engine.bg96, fullImageData, width, height, base, {
+    const wm = resolveBox(base, width, height, opts);
+    const templateImg = wm.size <= 56 ? this.engine.bg48 : this.engine.bg96;
+    return cleanFrame(templateImg, fullImageData, width, height, base, {
       ...opts,
-      gain: opts.gain ?? 0.6,
+      gain: opts.gain ?? 0.9,
     });
   }
 
@@ -2026,7 +2175,6 @@ export class VideoWatermarkEngine {
     bitrateMbps: string;
   }> {
     const onProgress = opts.onProgress || (() => {});
-    const gain = opts.gain ?? 0.6;
     const logoValue = opts.polarity === 'dark' ? 0 : 255;
     const removeWatermarkEnabled = opts.removeWatermarkEnabled ?? true;
     const enhancePreset: VideoEnhancePreset = opts.enhancePreset ?? 'none';
@@ -2114,46 +2262,19 @@ export class VideoWatermarkEngine {
       outHeight = srcHeight;
     }
 
-    // Prepare Watermark ROI on native source dimensions
-    const base =
-      opts.mode === 'gemini'
-        ? getWatermarkInfo(srcWidth, srcHeight)
-        : getVeoWatermarkInfo(srcWidth, srcHeight);
-    const wm = resolveBox(base, srcWidth, srcHeight, opts);
-    const roi = getRoi(srcWidth, srcHeight, wm);
-    const alpha = buildAlpha(this.engine.bg96, roi, wm, gain);
-    const region = { x: 0, y: 0, width: roi.width, height: roi.height };
-
-    // Optional Secondary Watermark ROI (when BOTH Flow "AI" Pill Badge and Gemini Star exist on the video)
-    const secMark = opts.secondaryMark;
-    const secWm: WatermarkBox | null = secMark
-      ? {
-          size: secMark.size,
-          x: secMark.x,
-          y: secMark.y,
-          width: secMark.size,
-          height: secMark.size,
-        }
-      : null;
-    const secRoi = secWm ? getRoi(srcWidth, srcHeight, secWm) : null;
-    const secAlpha =
-      secWm && secRoi && secMark
-        ? buildAlpha(
-            secMark.size <= 56 ? this.engine.bg48 : this.engine.bg96,
-            secRoi,
-            secWm,
-            secMark.gain
-          )
-        : null;
-    const secCanvas = secRoi
-      ? Object.assign(document.createElement('canvas'), {
-          width: secRoi.width,
-          height: secRoi.height,
-        })
-      : null;
-    const secCtx = secCanvas
-      ? secCanvas.getContext('2d', { willReadFrequently: true })!
-      : null;
+    // Prepare dynamic Watermark ROI state on native source dimensions
+    const base = getVeoWatermarkInfo(srcWidth, srcHeight);
+    let activeGain = opts.gain ?? 0.9;
+    let activeMode: TunerOptions['mode'] = opts.mode ?? 'veo';
+    let wm = resolveBox(base, srcWidth, srcHeight, opts);
+    let roi = getRoi(srcWidth, srcHeight, wm);
+    let alpha = buildAlpha(
+      wm.size <= 56 ? this.engine.bg48 : this.engine.bg96,
+      roi,
+      wm,
+      activeGain
+    );
+    let region = { x: 0, y: 0, width: roi.width, height: roi.height };
 
     // Small ROI Patch Canvas (CPU readback ONLY on the tiny corner watermark box!)
     const roiCanvas = Object.assign(document.createElement('canvas'), {
@@ -2161,6 +2282,56 @@ export class VideoWatermarkEngine {
       height: roi.height,
     });
     const roiCtx = roiCanvas.getContext('2d', { willReadFrequently: true })!;
+
+    let hasSecondary = false;
+    let secRoi = { x: 0, y: 0, width: 1, height: 1 };
+    let secAlpha: Float32Array = new Float32Array(1);
+    const secCanvas = Object.assign(document.createElement('canvas'), {
+      width: 1,
+      height: 1,
+    });
+    const secCtx = secCanvas.getContext('2d', { willReadFrequently: true })!;
+
+    const applyTunerConfig = (cfg: Partial<TunerOptions>) => {
+      activeGain = cfg.gain ?? 0.9;
+      activeMode = cfg.mode ?? 'veo';
+      wm = resolveBox(base, srcWidth, srcHeight, cfg);
+      roi = getRoi(srcWidth, srcHeight, wm);
+      alpha = buildAlpha(
+        wm.size <= 56 ? this.engine.bg48 : this.engine.bg96,
+        roi,
+        wm,
+        activeGain
+      );
+      region = { x: 0, y: 0, width: roi.width, height: roi.height };
+      roiCanvas.width = roi.width;
+      roiCanvas.height = roi.height;
+
+      const sm = cfg.secondaryMark;
+      if (sm) {
+        const swm: WatermarkBox = {
+          size: sm.size,
+          x: sm.x,
+          y: sm.y,
+          width: sm.size,
+          height: sm.size,
+        };
+        secRoi = getRoi(srcWidth, srcHeight, swm);
+        secAlpha = buildAlpha(
+          sm.size <= 56 ? this.engine.bg48 : this.engine.bg96,
+          secRoi,
+          swm,
+          sm.gain
+        );
+        secCanvas.width = secRoi.width;
+        secCanvas.height = secRoi.height;
+        hasSecondary = true;
+      } else {
+        hasSecondary = false;
+      }
+    };
+
+    applyTunerConfig(opts);
 
     // Output Canvas
     const outCanvas = Object.assign(document.createElement('canvas'), {
@@ -2189,7 +2360,7 @@ export class VideoWatermarkEngine {
 
     // Match the original video's exact bitrate so file size (MB) and quality stay 100% identical to original!
     const targetBitrate =
-       detectedVideoBitrate > 0
+      detectedVideoBitrate > 0
         ? enhancePreset !== 'none'
           ? Math.min(20_000_000, Math.round(detectedVideoBitrate * 1.2))
           : detectedVideoBitrate
@@ -2224,6 +2395,8 @@ export class VideoWatermarkEngine {
     const sink = new VideoSampleSink(videoTrack);
     let firstTimestamp: number | null = null;
     let lastTimestamp = -1;
+    let frameIndex = 0;
+    let bestLiveDetScore = 0;
 
     for await (const sample of sink.samples()) {
       if (firstTimestamp === null) firstTimestamp = sample.timestamp;
@@ -2240,9 +2413,46 @@ export class VideoWatermarkEngine {
       sample.draw(srcCtx, 0, 0, srcWidth, srcHeight);
       sample.close();
 
-      // 2. Unblend watermark(s) ONLY inside the tiny corner ROI(s) (every other pixel of the frame is 100% untouched!)
+      // 2. Live WebCodecs Decoded-Frame Auto-Detection & Unblending:
       if (removeWatermarkEnabled) {
-        if (secRoi && secCtx && secCanvas && secAlpha) {
+        // On frame 0 (and at frames 6, 15, 30, 50 if frame 0 was a blank/fade-in frame),
+        // run detectVideoWatermarkCandidate directly on the real WebCodecs-decoded frame!
+        if (
+          !opts.manualOverride &&
+          (frameIndex === 0 ||
+            (bestLiveDetScore < 0.10 &&
+              (frameIndex === 6 ||
+                frameIndex === 15 ||
+                frameIndex === 30 ||
+                frameIndex === 50)))
+        ) {
+          const liveFrameData = srcCtx.getImageData(0, 0, srcWidth, srcHeight);
+          const liveDet = detectVideoWatermarkCandidate(
+            liveFrameData,
+            srcWidth,
+            srcHeight,
+            this.engine.bg96
+          );
+          if (
+            (liveDet.matchFound && liveDet.score > bestLiveDetScore) ||
+            (frameIndex === 0 && bestLiveDetScore === 0)
+          ) {
+            if (liveDet.matchFound) {
+              bestLiveDetScore = liveDet.score;
+            }
+            applyTunerConfig({
+              gain: liveDet.gain,
+              offsetX: liveDet.offsetX,
+              offsetY: liveDet.offsetY,
+              sizeScale: liveDet.sizeScale,
+              polarity: opts.polarity ?? 'white',
+              mode: liveDet.mode === 'ai_pill' ? 'ai_pill' : 'veo',
+              secondaryMark: liveDet.secondaryMark,
+            });
+          }
+        }
+
+        if (hasSecondary) {
           secCtx.drawImage(
             srcCanvas,
             secRoi.x,
@@ -2277,7 +2487,7 @@ export class VideoWatermarkEngine {
           roi.height
         );
         const px = roiCtx.getImageData(0, 0, roi.width, roi.height);
-        if (opts.mode === 'ai_pill') {
+        if (activeMode === 'ai_pill') {
           removeAiPillWatermark(
             px,
             {
@@ -2286,7 +2496,7 @@ export class VideoWatermarkEngine {
               width: wm.width,
               height: wm.height,
             },
-            gain
+            activeGain
           );
         } else {
           removeWatermark(px, alpha, region, { alphaGain: 1, logoValue });
@@ -2294,6 +2504,8 @@ export class VideoWatermarkEngine {
         roiCtx.putImageData(px, 0, 0);
         srcCtx.drawImage(roiCanvas, roi.x, roi.y);
       }
+
+      frameIndex++;
 
       // 3. Only if user explicitly used the separate Enhancer tab, apply filter/scale
       if (needsFilterOrScale) {
