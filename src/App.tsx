@@ -38,6 +38,7 @@ import {
   detectWatermarkCandidate,
   detectVideoWatermarkCandidate,
   getAdaptiveImagePreset,
+  getAdaptiveVideoPreset,
   generateSampleWatermarkedImage,
   inspectFileAiSignatures,
 } from './lib/watermarkEngine';
@@ -164,11 +165,12 @@ export default function App() {
     height: 0,
   });
   const [imgTuner, setImgTuner] = useState<TunerOptions>({
-    gain: 0.6,
-    offsetX: -85,
-    offsetY: -85,
+    gain: 0.9,
+    offsetX: 0,
+    offsetY: 0,
     sizeScale: 1.0,
     polarity: 'white',
+    mode: 'gemini',
   });
   const [isImageProcessing, setIsImageProcessing] = useState<boolean>(false);
   const [cleanImageOutput, setCleanImageOutput] = useState<{
@@ -194,13 +196,17 @@ export default function App() {
     height: 0,
   });
   const [vidDuration, setVidDuration] = useState<number>(0);
+  const [vidDetectedLabel, setVidDetectedLabel] = useState<string>(
+    'Gemini & Google Flow Star (Auto-Locked)'
+  );
   const [vidTuner, setVidTuner] = useState<TunerOptions>({
-    gain: 0.6,
-    offsetX: -24,
-    offsetY: -24,
+    gain: 0.9,
+    offsetX: 0,
+    offsetY: 0,
     sizeScale: 1.0,
     polarity: 'white',
     mode: 'veo',
+    manualOverride: false,
   });
   const [isVideoProcessing, setIsVideoProcessing] = useState<boolean>(false);
   const [vidProgress, setVidProgress] = useState<{ progress: number; stage: string }>({
@@ -551,46 +557,63 @@ export default function App() {
         });
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
         setVidDuration(duration);
-        try {
-          video.currentTime = Math.min(0.5, duration ? duration * 0.2 : 0);
-          await new Promise<void>((r) => {
-            video.onseeked = () => r();
-            setTimeout(r, 350);
-          });
-        } catch {
-          // Ignore seek errors
-        }
 
         const width = video.videoWidth || 1280;
         const height = video.videoHeight || 720;
         setVidDimensions({ width, height });
 
-        if (imgEngine) {
-          const offscreen = document.createElement('canvas');
-          offscreen.width = width;
-          offscreen.height = height;
-          const ctx = offscreen.getContext('2d', { willReadFrequently: true })!;
+        const activeEngine = imgEngine || (await WatermarkEngine.create());
+        const offscreen = document.createElement('canvas');
+        offscreen.width = width;
+        offscreen.height = height;
+        const ctx = offscreen.getContext('2d', { willReadFrequently: true })!;
+
+        // Sample up to 3 timestamps across the video (15%, 50%, 80%) so if one scene has a bright
+        // or dark fade-in corner, we lock onto the clearest watermark frame!
+        const sampleTimes =
+          duration > 0.6
+            ? [
+                Math.min(0.4, duration * 0.15),
+                duration * 0.5,
+                duration * 0.8,
+              ]
+            : [0];
+
+        let bestDet: ReturnType<typeof detectVideoWatermarkCandidate> | null = null;
+        for (const t of sampleTimes) {
+          try {
+            video.currentTime = t;
+            await new Promise<void>((r) => {
+              video.onseeked = () => r();
+              setTimeout(r, 320);
+            });
+          } catch {
+            // Ignore seek errors
+          }
           ctx.drawImage(video, 0, 0, width, height);
           const frameData = ctx.getImageData(0, 0, width, height);
           const det = detectVideoWatermarkCandidate(
             frameData,
             width,
             height,
-            imgEngine.bg96
+            activeEngine.bg96
           );
+          if (!bestDet || (det.matchFound && det.score > bestDet.score)) {
+            bestDet = det;
+          }
+        }
+
+        if (bestDet) {
+          setVidDetectedLabel(bestDet.name);
           setVidTuner({
-            gain: det.gain,
-            offsetX: det.offsetX,
-            offsetY: det.offsetY,
-            sizeScale: det.sizeScale,
+            gain: bestDet.gain,
+            offsetX: bestDet.offsetX,
+            offsetY: bestDet.offsetY,
+            sizeScale: bestDet.sizeScale,
             polarity: 'white',
-            mode:
-              det.mode === 'ai_pill'
-                ? 'ai_pill'
-                : det.presetKey === 'sparkle'
-                ? 'gemini'
-                : 'veo',
-            secondaryMark: det.secondaryMark,
+            mode: bestDet.mode === 'ai_pill' ? 'ai_pill' : 'veo',
+            secondaryMark: bestDet.secondaryMark,
+            manualOverride: false,
           });
         }
       } catch (err) {
@@ -2226,6 +2249,154 @@ export default function App() {
                 {/* Video Action Area */}
                 {!cleanVideoOutput ? (
                   <div className="space-y-4">
+                    {/* Auto-Detected Watermark Status Bar + Fine-Tune Toggle */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 text-xs">
+                      <div className="flex items-center gap-2 text-emerald-950 font-semibold">
+                        <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>
+                          Target Watermark:{' '}
+                          <strong className="font-bold text-emerald-800">
+                            {vidDetectedLabel}
+                          </strong>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowFineTune((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-50 text-emerald-800 font-semibold transition-colors cursor-pointer"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        <span>
+                          {showFineTune ? 'Hide Fine-Tune' : 'Fine-Tune Position'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {showFineTune && (
+                      <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVidDetectedLabel(
+                                'Gemini & Google Flow Star (Multi-Frame Auto-Lock)'
+                              );
+                              setVidTuner((p) => ({
+                                ...p,
+                                manualOverride: false,
+                              }));
+                            }}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                              !vidTuner.manualOverride
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            Auto-Detect (Multi-Frame Lock)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVidDetectedLabel('Gemini & Flow AI Star (Preset)');
+                              setVidTuner(
+                                getAdaptiveVideoPreset(
+                                  'sparkle',
+                                  vidDimensions.width,
+                                  vidDimensions.height
+                                )
+                              );
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-emerald-300 text-xs font-semibold text-slate-700 cursor-pointer"
+                          >
+                            Gemini / Flow AI Star
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVidDetectedLabel('Veo Corner Star (Preset)');
+                              setVidTuner(
+                                getAdaptiveVideoPreset(
+                                  'corner',
+                                  vidDimensions.width,
+                                  vidDimensions.height
+                                )
+                              );
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-emerald-300 text-xs font-semibold text-slate-700 cursor-pointer"
+                          >
+                            Veo Corner Star
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVidDetectedLabel('Flow "AI" Pill Badge (Preset)');
+                              setVidTuner(
+                                getAdaptiveVideoPreset(
+                                  'ai_pill',
+                                  vidDimensions.width,
+                                  vidDimensions.height
+                                )
+                              );
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-emerald-300 text-xs font-semibold text-slate-700 cursor-pointer"
+                          >
+                            Flow &quot;AI&quot; Pill Badge
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <div className="flex justify-between text-xs mb-1">
+                              <span className="text-slate-600">
+                                Strength (Alpha Gain)
+                              </span>
+                              <span className="font-mono font-semibold">
+                                {vidTuner.gain.toFixed(2)}×
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.30"
+                              max="1.60"
+                              step="0.02"
+                              value={vidTuner.gain}
+                              onChange={(e) =>
+                                setVidTuner((p) => ({
+                                  ...p,
+                                  gain: parseFloat(e.target.value),
+                                  manualOverride: true,
+                                }))
+                              }
+                              className="w-full"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-xs mb-1">
+                              <span className="text-slate-600">Logo Size</span>
+                              <span className="font-mono font-semibold">
+                                {Math.round(vidTuner.sizeScale * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.40"
+                              max="2.20"
+                              step="0.02"
+                              value={vidTuner.sizeScale}
+                              onChange={(e) =>
+                                setVidTuner((p) => ({
+                                  ...p,
+                                  sizeScale: parseFloat(e.target.value),
+                                  manualOverride: true,
+                                }))
+                              }
+                              className="w-full"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     <a
                       href={processAdUrl}
                       target={processAdUrl ? '_blank' : undefined}
