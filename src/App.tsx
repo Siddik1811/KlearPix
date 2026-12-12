@@ -38,6 +38,7 @@ import {
   getCanvasFilterForPreset,
   detectWatermarkCandidate,
   detectVideoWatermarkCandidate,
+  detectVideoWatermarkFromFrames,
   getAdaptiveImagePreset,
   getAdaptiveVideoPreset,
   generateSampleWatermarkedImage,
@@ -584,40 +585,46 @@ export default function App() {
         offscreen.height = height;
         const ctx = offscreen.getContext('2d', { willReadFrequently: true })!;
 
-        // Sample up to 3 timestamps across the video (15%, 50%, 80%) so if one scene has a bright
-        // or dark fade-in corner, we lock onto the clearest watermark frame!
+        // Sample up to 6 timestamps across the video (10%..88%) and run Temporal Multi-Frame Consensus
+        // so moving scene clutter cancels out and the static Gemini / Veo / Flow corner watermark locks pixel-exact!
         const sampleTimes =
-          duration > 0.6
+          duration > 0.8
             ? [
-                Math.min(0.4, duration * 0.15),
-                duration * 0.5,
-                duration * 0.8,
+                duration * 0.10,
+                duration * 0.26,
+                duration * 0.42,
+                duration * 0.58,
+                duration * 0.74,
+                duration * 0.88,
               ]
+            : duration > 0.2
+            ? [duration * 0.15, duration * 0.55, duration * 0.85]
             : [0];
 
-        let bestDet: ReturnType<typeof detectVideoWatermarkCandidate> | null = null;
+        const sampledFrames: ImageData[] = [];
         for (const t of sampleTimes) {
           try {
             video.currentTime = t;
             await new Promise<void>((r) => {
               video.onseeked = () => r();
-              setTimeout(r, 320);
+              setTimeout(r, 350);
             });
           } catch {
             // Ignore seek errors
           }
           ctx.drawImage(video, 0, 0, width, height);
-          const frameData = ctx.getImageData(0, 0, width, height);
-          const det = detectVideoWatermarkCandidate(
-            frameData,
-            width,
-            height,
-            activeEngine.bg96
-          );
-          if (!bestDet || (det.matchFound && det.score > bestDet.score)) {
-            bestDet = det;
-          }
+          sampledFrames.push(ctx.getImageData(0, 0, width, height));
         }
+
+        const bestDet =
+          sampledFrames.length > 0
+            ? detectVideoWatermarkFromFrames(
+                sampledFrames,
+                width,
+                height,
+                activeEngine.bg96
+              )
+            : null;
 
         if (bestDet) {
           setVidDetectedMatch(bestDet.matchFound);
@@ -978,20 +985,22 @@ export default function App() {
       pipelineMode === 'enhance' ? upscaleTarget : 'native';
 
     // CRITICAL SAFETY RULE for Mode 5 (No-AI-Tag Shield):
-    // Only erase a video corner watermark if autoRemoveWatermarkInShield is ON AND a real
-    // Gemini/Veo star or Flow AI badge was positively detected (vidDetectedMatch === true).
-    // Clean videos without a watermark stay 100% untouched in the corner!
+    // When autoRemoveWatermarkInShield is ON, run the 8-frame WebCodecs temporal pre-scan with
+    // skipIfNotDetected: true so real Gemini/Veo stars or Flow AI badges are cleanly removed,
+    // while clean videos without any corner watermark stay 100% untouched!
     const shouldRemoveWm =
       pipelineMode === 'enhance'
         ? alsoRemoveWatermarkInEnhancer
         : pipelineMode === 'aitag_shield'
-        ? autoRemoveWatermarkInShield && vidDetectedMatch
+        ? autoRemoveWatermarkInShield
         : true;
 
     try {
       const res = await vidEngine.process(videoFile, {
         ...vidTuner,
         removeWatermarkEnabled: shouldRemoveWm,
+        preDetectedMatch: vidDetectedMatch,
+        skipIfNotDetected: pipelineMode === 'aitag_shield',
         enhancePreset: activePreset,
         upscaleTarget: activeUpscale,
         aiTagStealthShield: true,
@@ -1000,7 +1009,7 @@ export default function App() {
             progress: info.progress,
             stage:
               info.stage ||
-              'Removing corner watermark while preserving 100% original video quality & MB...',
+              'Removing corner watermark · Exact native resolution & lossless-grade quality...',
           }),
       });
       inspectFileAiSignatures(res.blob)
@@ -2461,7 +2470,9 @@ export default function App() {
                       ) : (
                         <>
                           <Wand2 className="w-5 h-5" />
-                          <span>Remove Video Watermark (Keep Original Quality & MB)</span>
+                          <span>
+                            Remove Video Watermark (Exact {vidDimensions.width}×{vidDimensions.height} Lossless Quality)
+                          </span>
                         </>
                       )}
                     </a>
@@ -2480,7 +2491,7 @@ export default function App() {
                           />
                         </div>
                         <p className="text-center text-xs font-mono text-slate-500">
-                          {Math.round(vidProgress.progress * 100)}% completed — preserving original resolution, bitrate & audio
+                          {Math.round(vidProgress.progress * 100)}% completed — exact {vidDimensions.width}×{vidDimensions.height}px native resolution, high-bitrate H.264 & lossless audio
                         </p>
                       </div>
                     )}
@@ -2497,9 +2508,9 @@ export default function App() {
                           Clean Original-Quality Video Ready to Download!
                         </h3>
                         <p className="text-xs text-slate-600">
-                          MP4 ({cleanVideoOutput.sizeMb} MB) ·{' '}
+                          MP4 ({cleanVideoOutput.sizeMb} MB · {cleanVideoOutput.bitrateMbps} Mbps) · Exact{' '}
                           {cleanVideoOutput.outWidth || vidDimensions.width}×
-                          {cleanVideoOutput.outHeight || vidDimensions.height}px · Original Quality & Audio Intact
+                          {cleanVideoOutput.outHeight || vidDimensions.height}px · Lossless Audio Intact
                         </p>
                       </div>
                     </div>
