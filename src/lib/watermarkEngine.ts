@@ -90,31 +90,56 @@ export function removeWatermark(
     }
   }
 
-  // 1. Directional Clean-Boundary Background Estimator (bgEst):
-  // For every pixel (r, c) in the ROI, interpolate the local background RGB from clean
-  // unwatermarked pixels (effMask < 0.006), stepping 2-3 pixels further out into clean
-  // background so H.264 / JPEG compression halos never leak into bgEst.
+  // 1. Bilateral Edge-Preserving Clean-Boundary Background Estimator (bgEst):
+  // For every pixel (r, c) in the ROI, collect the 4 directional clean boundary samples
+  // (Left, Right, Top, Bottom at effMask < 0.006, stepping 2-3px further out into clean background)
+  // and weight them bilaterally so a star straddling a sharp two-tone edge (e.g. gray wall vs white floor)
+  // never bleeds the brighter surface onto the darker surface or vice versa.
   const bgEst = new Float32Array(rw * rh * 3);
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
-      let wSum = 0;
-      let rSum = 0;
-      let gSum = 0;
-      let bSum = 0;
+      const curIdx = ((y + r) * imgW + (x + c)) * 4;
+      const lumW =
+        0.299 * data[curIdx] +
+        0.587 * data[curIdx + 1] +
+        0.114 * data[curIdx + 2];
+      const aCur = Math.min(0.85, alphaMap[r * rw + c] * userGain);
+      const aPrelim = Math.min(0.75, aCur * 0.62);
+      const estBgLum =
+        logoValue >= 128
+          ? aPrelim > 0.01
+            ? Math.max(0, (lumW - aPrelim * 255.0) / (1.0 - aPrelim))
+            : lumW
+          : aPrelim > 0.01
+            ? Math.min(255, lumW / (1.0 - aPrelim))
+            : lumW;
 
-      // Left boundary (4x horizontal priority so stars straddling horizontal/diagonal edges stay sharp)
+      const samples: Array<{
+        r: number;
+        g: number;
+        b: number;
+        lum: number;
+        baseW: number;
+      }> = [];
+
+      // Left boundary (4x horizontal priority)
       for (let cl = c - 1; cl >= 0; cl--) {
         if (effMask[r * rw + cl] < 0.006) {
           const c1 = Math.max(0, cl - 2);
           const c2 = Math.max(0, cl - 3);
           const d = c - c1;
-          const w = 4.0 / (d * d);
           const idx1 = ((y + r) * imgW + (x + c1)) * 4;
           const idx2 = ((y + r) * imgW + (x + c2)) * 4;
-          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
-          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
-          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
-          wSum += w;
+          const sr = 0.5 * (data[idx1] + data[idx2]);
+          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
+          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
+          samples.push({
+            r: sr,
+            g: sg,
+            b: sb,
+            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
+            baseW: 4.0 / (d * d),
+          });
           break;
         }
       }
@@ -124,13 +149,18 @@ export function removeWatermark(
           const c1 = Math.min(rw - 1, cr + 2);
           const c2 = Math.min(rw - 1, cr + 3);
           const d = c1 - c;
-          const w = 4.0 / (d * d);
           const idx1 = ((y + r) * imgW + (x + c1)) * 4;
           const idx2 = ((y + r) * imgW + (x + c2)) * 4;
-          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
-          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
-          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
-          wSum += w;
+          const sr = 0.5 * (data[idx1] + data[idx2]);
+          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
+          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
+          samples.push({
+            r: sr,
+            g: sg,
+            b: sb,
+            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
+            baseW: 4.0 / (d * d),
+          });
           break;
         }
       }
@@ -140,13 +170,18 @@ export function removeWatermark(
           const r1 = Math.max(0, ru - 2);
           const r2 = Math.max(0, ru - 3);
           const d = r - r1;
-          const w = 1.0 / (d * d);
           const idx1 = ((y + r1) * imgW + (x + c)) * 4;
           const idx2 = ((y + r2) * imgW + (x + c)) * 4;
-          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
-          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
-          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
-          wSum += w;
+          const sr = 0.5 * (data[idx1] + data[idx2]);
+          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
+          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
+          samples.push({
+            r: sr,
+            g: sg,
+            b: sb,
+            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
+            baseW: 1.5 / (d * d),
+          });
           break;
         }
       }
@@ -156,27 +191,55 @@ export function removeWatermark(
           const r1 = Math.min(rh - 1, rd + 2);
           const r2 = Math.min(rh - 1, rd + 3);
           const d = r1 - r;
-          const w = 1.0 / (d * d);
           const idx1 = ((y + r1) * imgW + (x + c)) * 4;
           const idx2 = ((y + r2) * imgW + (x + c)) * 4;
-          rSum += 0.5 * (data[idx1] + data[idx2]) * w;
-          gSum += 0.5 * (data[idx1 + 1] + data[idx2 + 1]) * w;
-          bSum += 0.5 * (data[idx1 + 2] + data[idx2 + 2]) * w;
-          wSum += w;
+          const sr = 0.5 * (data[idx1] + data[idx2]);
+          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
+          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
+          samples.push({
+            r: sr,
+            g: sg,
+            b: sb,
+            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
+            baseW: 1.5 / (d * d),
+          });
           break;
         }
       }
 
+      let wSum = 0;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        let polarityFactor = 1.0;
+        if (logoValue >= 128) {
+          const overBright = Math.max(0, s.lum - (lumW + 2.0));
+          polarityFactor = Math.exp(-(overBright * overBright) / 14.0);
+        } else {
+          const underDark = Math.max(0, lumW - 2.0 - s.lum);
+          polarityFactor = Math.exp(-(underDark * underDark) / 14.0);
+        }
+        const diffEst = s.lum - estBgLum;
+        const affinityFactor = 1.0 / (1.0 + (diffEst * diffEst) / 144.0);
+        const w = s.baseW * polarityFactor * affinityFactor;
+        rSum += s.r * w;
+        gSum += s.g * w;
+        bSum += s.b * w;
+        wSum += w;
+      }
+
       const bi = (r * rw + c) * 3;
-      if (wSum > 0) {
+      if (wSum > 1e-7) {
         bgEst[bi] = rSum / wSum;
         bgEst[bi + 1] = gSum / wSum;
         bgEst[bi + 2] = bSum / wSum;
       } else {
-        const idx = ((y + r) * imgW + (x + c)) * 4;
-        bgEst[bi] = data[idx];
-        bgEst[bi + 1] = data[idx + 1];
-        bgEst[bi + 2] = data[idx + 2];
+        bgEst[bi] = data[curIdx];
+        bgEst[bi + 1] = data[curIdx + 1];
+        bgEst[bi + 2] = data[curIdx + 2];
       }
     }
   }
@@ -489,6 +552,8 @@ function evaluateAiPillCandidate(
 
 /**
  * Multi-scale bottom-right detector for the Google Flow / Imagen "AI" rounded pill badge.
+ * Scans across all plausible pill badge widths (from 18px on crops up to 136px on 2K/4K images)
+ * so both cropped corner screenshots and full-resolution 8MB+ images/videos are accurately detected.
  */
 export function detectAiPillBadgeCandidate(
   imageData: ImageData,
@@ -497,13 +562,12 @@ export function detectAiPillBadgeCandidate(
 ): { found: boolean; score: number; x: number; y: number; w: number; h: number } {
   const data = imageData.data;
   const minDim = Math.min(width, height);
-  const scale = minDim / 335;
-  const minW = Math.max(16, Math.round(18 * scale));
+  const minW = Math.max(18, Math.round(minDim * 0.018));
   const maxW = Math.min(
-    Math.floor(minDim * 0.22),
-    Math.max(44, Math.round(42 * scale))
+    136,
+    Math.max(46, Math.round(minDim * 0.115))
   );
-  const stepW = Math.max(2, Math.round(2 * scale));
+  const stepW = minDim > 1100 ? 3 : 2;
 
   let best = { found: false, score: 0, x: 0, y: 0, w: 0, h: 0 };
 
@@ -511,11 +575,17 @@ export function detectAiPillBadgeCandidate(
     const ph = Math.max(12, Math.round(pw * 0.71));
     const tpl = buildAiPillBadgeTemplate(pw, ph);
 
-    const searchXStart = Math.max(4, width - Math.round(pw * 3.4));
+    const searchXStart = Math.max(
+      4,
+      width - Math.round(Math.max(pw * 4.5, minDim * 0.26))
+    );
     const searchXEnd = width - pw - 3;
-    const searchYStart = Math.max(4, height - Math.round(ph * 3.6));
+    const searchYStart = Math.max(
+      4,
+      height - Math.round(Math.max(ph * 4.5, minDim * 0.26))
+    );
     const searchYEnd = height - ph - 3;
-    const stepXY = Math.max(1, Math.round(scale));
+    const stepXY = Math.max(1, Math.min(2, Math.floor(pw / 16)));
 
     for (let sy = searchYStart; sy <= searchYEnd; sy += stepXY) {
       for (let sx = searchXStart; sx <= searchXEnd; sx += stepXY) {
@@ -537,14 +607,14 @@ export function detectAiPillBadgeCandidate(
   }
 
   // 1-pixel fine refinement around the best pill match
-  if (best.score >= 0.46) {
+  if (best.score >= 0.45) {
     let ref = { ...best };
-    for (let dw = -2; dw <= 2; dw++) {
+    for (let dw = -3; dw <= 3; dw++) {
       const pw = Math.max(14, best.w + dw);
       const ph = Math.max(10, Math.round(pw * 0.71));
       const tpl = buildAiPillBadgeTemplate(pw, ph);
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dx = -3; dx <= 3; dx++) {
           const ncc = evaluateAiPillCandidate(
             data,
             width,
@@ -575,9 +645,10 @@ export function detectAiPillBadgeCandidate(
 }
 
 /**
- * 8-Directional Biharmonic Capsule Surface Inpainter for the "AI" rounded pill badge.
+ * Bilateral 8-Directional Biharmonic Capsule Surface Inpainter for the "AI" rounded pill badge.
  * Since the "AI" badge contains both a white capsule background and dark "A"/"I" letters,
- * this reconstructs the exact underlying floor/scene texture across the capsule with zero ghosting.
+ * this reconstructs the exact underlying floor/scene texture across the capsule while filtering
+ * out dark boundary outliers (such as a dark marble floor vein running just below the badge).
  */
 export function removeAiPillWatermark(
   patchData: ImageData,
@@ -594,7 +665,7 @@ export function removeAiPillWatermark(
   const pillY =
     pillBoxInPatch.y + Math.round((pillBoxInPatch.height - pillH) * 0.5);
 
-  const pad = Math.max(2, Math.round(pillH * 0.16));
+  const pad = Math.max(3, Math.round(pillH * 0.22));
   const x0 = Math.max(1, pillX - pad);
   const y0 = Math.max(1, pillY - pad);
   const x1 = Math.min(imgW - 2, pillX + pillW + pad);
@@ -611,13 +682,13 @@ export function removeAiPillWatermark(
     for (let c = 0; c < bw; c++) {
       const u = (x0 + c - pillX) / pillW;
       const cx = Math.max(0.28, Math.min(0.72, u));
-      const dx = (u - cx) / 0.35;
-      const dy = (v - 0.5) / 0.58;
+      const dx = (u - cx) / 0.36;
+      const dy = (v - 0.5) / 0.62;
       const dist = Math.sqrt(dx * dx + dy * dy);
-      if (dist <= 0.84) {
+      if (dist <= 0.88) {
         mask[r * bw + c] = blendScale;
-      } else if (dist < 1.14) {
-        mask[r * bw + c] = ((1.14 - dist) / 0.3) * blendScale;
+      } else if (dist < 1.18) {
+        mask[r * bw + c] = ((1.18 - dist) / 0.3) * blendScale;
       } else {
         mask[r * bw + c] = 0.0;
       }
@@ -645,16 +716,19 @@ export function removeAiPillWatermark(
       const px = x0 + c;
       const idx = (py * imgW + px) * 4;
 
-      let sumW = 0;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
+      const samples: Array<{
+        r: number;
+        g: number;
+        b: number;
+        lum: number;
+        baseW: number;
+      }> = [];
 
       for (let d = 0; d < dirs.length; d++) {
         const dc = dirs[d][0];
         const dr = dirs[d][1];
         let step = 1;
-        while (step < Math.max(bw, bh) + 6) {
+        while (step < Math.max(bw, bh) + 8) {
           const nc = c + dc * step;
           const nr = r + dr * step;
           const nx = x0 + nc;
@@ -663,40 +737,71 @@ export function removeAiPillWatermark(
           const inBox = nc >= 0 && nc < bw && nr >= 0 && nr < bh;
           const nm = inBox ? mask[nr * bw + nc] : 0;
           if (nm <= 0.005) {
-            const sx = Math.max(0, Math.min(imgW - 1, nx + dc));
-            const sy = Math.max(0, Math.min(imgH - 1, ny + dr));
-            const sIdx = (sy * imgW + sx) * 4;
+            const sx1 = Math.max(0, Math.min(imgW - 1, nx + dc * 2));
+            const sy1 = Math.max(0, Math.min(imgH - 1, ny + dr * 2));
+            const sx2 = Math.max(0, Math.min(imgW - 1, nx + dc * 3));
+            const sy2 = Math.max(0, Math.min(imgH - 1, ny + dr * 3));
+            const sIdx1 = (sy1 * imgW + sx1) * 4;
+            const sIdx2 = (sy2 * imgW + sx2) * 4;
+            const sr = 0.5 * (orig[sIdx1] + orig[sIdx2]);
+            const sg = 0.5 * (orig[sIdx1 + 1] + orig[sIdx2 + 1]);
+            const sb = 0.5 * (orig[sIdx1 + 2] + orig[sIdx2 + 2]);
             const dist = step * (dc !== 0 && dr !== 0 ? 1.414 : 1.0);
-            const w = 1.0 / (dist * dist);
-            sumW += w;
-            sumR += w * orig[sIdx];
-            sumG += w * orig[sIdx + 1];
-            sumB += w * orig[sIdx + 2];
+            const dirPriority = dr === 0 ? 3.5 : dc === 0 ? 1.2 : 0.8;
+            samples.push({
+              r: sr,
+              g: sg,
+              b: sb,
+              lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
+              baseW: dirPriority / (dist * dist),
+            });
             break;
           }
           step++;
         }
       }
 
-      if (sumW > 0) {
-        const hash = ((px * 374761393 + py * 668265263) ^ 0x5bf03635) >>> 0;
-        const grain = ((hash & 3) - 1.5) * 0.7;
-        const estR = sumR / sumW + grain;
-        const estG = sumG / sumW + grain;
-        const estB = sumB / sumW + grain;
+      if (samples.length > 0) {
+        // Compute reference surface luminance from the highest-priority horizontal/upper samples
+        // so a dark floor vein below the pill is down-weighted and never smeared upward
+        const sortedLums = samples.map((s) => s.lum).sort((a, b) => a - b);
+        const refLum = sortedLums[Math.min(sortedLums.length - 1, Math.floor(sortedLums.length * 0.6))];
 
-        data[idx] = Math.max(
-          0,
-          Math.min(255, Math.round(orig[idx] * (1 - m) + estR * m))
-        );
-        data[idx + 1] = Math.max(
-          0,
-          Math.min(255, Math.round(orig[idx + 1] * (1 - m) + estG * m))
-        );
-        data[idx + 2] = Math.max(
-          0,
-          Math.min(255, Math.round(orig[idx + 2] * (1 - m) + estB * m))
-        );
+        let sumW = 0;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const s = samples[i];
+          const diff = s.lum - refLum;
+          const affinity = 1.0 / (1.0 + (diff * diff) / 324.0);
+          const w = s.baseW * affinity;
+          sumW += w;
+          sumR += w * s.r;
+          sumG += w * s.g;
+          sumB += w * s.b;
+        }
+
+        if (sumW > 0) {
+          const hash = ((px * 374761393 + py * 668265263) ^ 0x5bf03635) >>> 0;
+          const grain = ((hash & 3) - 1.5) * 0.7;
+          const estR = sumR / sumW + grain;
+          const estG = sumG / sumW + grain;
+          const estB = sumB / sumW + grain;
+
+          data[idx] = Math.max(
+            0,
+            Math.min(255, Math.round(orig[idx] * (1 - m) + estR * m))
+          );
+          data[idx + 1] = Math.max(
+            0,
+            Math.min(255, Math.round(orig[idx + 1] * (1 - m) + estG * m))
+          );
+          data[idx + 2] = Math.max(
+            0,
+            Math.min(255, Math.round(orig[idx + 2] * (1 - m) + estB * m))
+          );
+        }
       }
     }
   }
@@ -863,10 +968,24 @@ export function getAdaptiveVideoPreset(
   };
 }
 
-// ── Multi-Scale 4-Quadrant Star Prominence + NCC Auto-Detection ──
+// ── Multi-Scale 4-Quadrant Star Prominence + Curved-Boundary Normal + NCC Auto-Detection ──
+interface ContourSamplePoint {
+  qi: number;
+  inX: number;
+  inY: number;
+  outX: number;
+  outY: number;
+}
+
 const alphaTemplateCache = new Map<
   number,
-  { raw: Uint8ClampedArray; alphas: Float32Array; gradMag: Float32Array; size: number }
+  {
+    raw: Uint8ClampedArray;
+    alphas: Float32Array;
+    gradMag: Float32Array;
+    contourPts: ContourSamplePoint[];
+    size: number;
+  }
 >();
 
 function getAlphaTemplateData(bgImg: HTMLImageElement, size: number) {
@@ -887,15 +1006,33 @@ function getAlphaTemplateData(bgImg: HTMLImageElement, size: number) {
     alphas[i] = Math.max(raw[o], raw[o + 1], raw[o + 2]) / 255.0;
   }
   const gradMag = new Float32Array(size * size);
+  const contourPts: ContourSamplePoint[] = [];
+  const half = size * 0.5;
+  const stepIn = Math.max(1.4, size * 0.044);
+  const stepOut = Math.max(2.4, size * 0.074);
+
   for (let r = 1; r < size - 1; r++) {
     for (let col = 1; col < size - 1; col++) {
       const idx = r * size + col;
       const gx = alphas[idx + 1] - alphas[idx - 1];
       const gy = alphas[(r + 1) * size + col] - alphas[(r - 1) * size + col];
-      gradMag[idx] = Math.sqrt(gx * gx + gy * gy);
+      const gMag = Math.sqrt(gx * gx + gy * gy);
+      gradMag[idx] = gMag;
+      if (gMag >= 0.06) {
+        const nx = gx / gMag;
+        const ny = gy / gMag;
+        const qi = (r < half ? 0 : 2) + (col < half ? 0 : 1);
+        contourPts.push({
+          qi,
+          inX: Math.round(col + nx * stepIn),
+          inY: Math.round(r + ny * stepIn),
+          outX: Math.round(col - nx * stepOut),
+          outY: Math.round(r - ny * stepOut),
+        });
+      }
     }
   }
-  const template = { raw, alphas, gradMag, size };
+  const template = { raw, alphas, gradMag, contourPts, size };
   alphaTemplateCache.set(size, template);
   return template;
 }
@@ -908,12 +1045,36 @@ export function evaluateCandidateMatch(
   box: { x: number; y: number; size: number }
 ): { score: number; variance: number; estGain: number } {
   const { x, y, size } = box;
-  if (x < 0 || y < 0 || x + size > width || y + size > height || size < 12) {
+  if (x < 2 || y < 2 || x + size > width - 2 || y + size > height - 2 || size < 12) {
     return { score: -1, variance: 0, estGain: 0.85 };
   }
   const template = getAlphaTemplateData(bgImg, size);
   const { alphas } = template;
   const data = imageData.data;
+
+  // Quick 4-Tip Dark-Edge Guard:
+  // On a real semi-transparent white star, none of the 4 cardinal tips can have an extreme
+  // dark-object contrast step (> 55 LSB) or be significantly darker than the outer pixel just beyond the tip.
+  const cx = x + size * 0.5;
+  const cy = y + size * 0.5;
+  const rTip = size * 0.35;
+  const rOut = size * 0.54;
+  const sampleLum = (px: number, py: number) => {
+    const ix = Math.max(0, Math.min(width - 1, Math.round(px)));
+    const iy = Math.max(0, Math.min(height - 1, Math.round(py)));
+    const o = (iy * width + ix) * 4;
+    return 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+  };
+  const dN = sampleLum(cx, cy - rTip) - sampleLum(cx, cy - rOut);
+  const dS = sampleLum(cx, cy + rTip) - sampleLum(cx, cy + rOut);
+  const dW = sampleLum(cx - rTip, cy) - sampleLum(cx - rOut, cy);
+  const dE = sampleLum(cx + rTip, cy) - sampleLum(cx + rOut, cy);
+  if (dN < 0.8 || dS < 0.8 || dW < 0.8 || dE < 0.8) {
+    return { score: 0, variance: 0, estGain: 0.85 };
+  }
+  if (dN > 55 || dS > 55 || dW > 55 || dE > 55) {
+    return { score: 0, variance: 0, estGain: 0.85 };
+  }
 
   let sumCore = 0;
   let sumCoreA = 0;
@@ -1013,6 +1174,44 @@ export function evaluateCandidateMatch(
     return { score: 0, variance: varL, estGain: 0.85 };
   }
 
+  // Condition 4: 4-Quadrant Curved Concave Boundary Verification
+  // Rejects false positives on rectangular table/floor corners (where 1-2 quadrants have negative or >55 LSB steps across the curved star contour).
+  const { contourPts } = template;
+  if (contourPts.length >= 16) {
+    const cPos = [0, 0, 0, 0];
+    const cCnt = [0, 0, 0, 0];
+    const cDelta = [0, 0, 0, 0];
+    for (let i = 0; i < contourPts.length; i++) {
+      const p = contourPts[i];
+      const ix1 = Math.max(0, Math.min(width - 1, x + p.inX));
+      const iy1 = Math.max(0, Math.min(height - 1, y + p.inY));
+      const ix2 = Math.max(0, Math.min(width - 1, x + p.outX));
+      const iy2 = Math.max(0, Math.min(height - 1, y + p.outY));
+      const oIn = (iy1 * width + ix1) * 4;
+      const oOut = (iy2 * width + ix2) * 4;
+      const lIn =
+        0.299 * data[oIn] + 0.587 * data[oIn + 1] + 0.114 * data[oIn + 2];
+      const lOut =
+        0.299 * data[oOut] + 0.587 * data[oOut + 1] + 0.114 * data[oOut + 2];
+      const d = lIn - lOut;
+      cCnt[p.qi]++;
+      cDelta[p.qi] += d;
+      if (d >= 1.5 && d <= 52.0) cPos[p.qi]++;
+    }
+    let validArcs = 0;
+    for (let q = 0; q < 4; q++) {
+      const rRatio = cCnt[q] > 0 ? cPos[q] / cCnt[q] : 0;
+      const mD = cCnt[q] > 0 ? cDelta[q] / cCnt[q] : 0;
+      if (rRatio < 0.28 || mD < 0.8 || mD > 55.0) {
+        return { score: 0, variance: varL, estGain: 0.85 };
+      }
+      if (rRatio >= 0.48 && mD >= 1.5) validArcs++;
+    }
+    if (validArcs < 3) {
+      return { score: 0, variance: varL, estGain: 0.85 };
+    }
+  }
+
   const meanCoreA = sumCoreA / nCore;
   const estGain = Math.max(
     0.55,
@@ -1024,9 +1223,11 @@ export function evaluateCandidateMatch(
 }
 
 /**
- * Evaluates a 4-pointed star candidate using Row-Wise Background Residual Correlation.
- * Detects semi-transparent stars even when they straddle a high-contrast wall/floor edge
- * (e.g. a 32-34px Gemini star placed above-left of a Flow "AI" pill badge).
+ * Evaluates a 4-pointed star candidate using 4-Quadrant Curved Concave Boundary Normal Steps.
+ * Detects semi-transparent stars even when a sharp two-tone wall/floor edge cuts right through the star
+ * (e.g. a 30-36px Gemini star placed above-left of a Flow "AI" pill badge).
+ * Because each inward normal steps only ~4px across the 4 concave boundary arcs (NW, NE, SW, SE),
+ * both samples lie on the same side of any straight scene edge in all 4 quadrants.
  */
 function evaluateRowResidualStarMatch(
   imageData: ImageData,
@@ -1039,101 +1240,62 @@ function evaluateRowResidualStarMatch(
   if (x < 3 || y < 3 || x + size >= width - 3 || y + size >= height - 3 || size < 14) {
     return { score: -1, estGain: 0.85 };
   }
-  const { alphas } = getAlphaTemplateData(bgImg, size);
+  const { contourPts } = getAlphaTemplateData(bgImg, size);
+  if (contourPts.length < 16) {
+    return { score: 0, estGain: 0.85 };
+  }
   const data = imageData.data;
 
-  let sumR = 0;
-  let sumA = 0;
-  let sumR2 = 0;
-  let sumA2 = 0;
-  let sumRA = 0;
-  let n = 0;
-  let leftBetter = 0;
-  let rightBetter = 0;
-  let coreCnt = 0;
-  let coreResSum = 0;
-  let coreA = 0;
-  let coreDarkOutlier = 0;
+  const qPos = [0, 0, 0, 0];
+  const qCnt = [0, 0, 0, 0];
+  const qDeltaSum = [0, 0, 0, 0];
 
-  for (let r = 0; r < size; r++) {
-    const py = y + r;
-    let lCol = 0;
-    while (lCol < size && alphas[r * size + lCol] < 0.015) lCol++;
-    if (lCol >= size) continue;
-    const lx = Math.max(0, x + lCol - 2);
+  for (let i = 0; i < contourPts.length; i++) {
+    const p = contourPts[i];
+    const ix1 = Math.max(0, Math.min(width - 1, x + p.inX));
+    const iy1 = Math.max(0, Math.min(height - 1, y + p.inY));
+    const ix2 = Math.max(0, Math.min(width - 1, x + p.outX));
+    const iy2 = Math.max(0, Math.min(height - 1, y + p.outY));
 
-    let rCol = size - 1;
-    while (rCol >= 0 && alphas[r * size + rCol] < 0.015) rCol--;
-    const rx = Math.min(width - 1, x + rCol + 2);
+    const oIn = (iy1 * width + ix1) * 4;
+    const oOut = (iy2 * width + ix2) * 4;
+    const lumIn =
+      0.299 * data[oIn] + 0.587 * data[oIn + 1] + 0.114 * data[oIn + 2];
+    const lumOut =
+      0.299 * data[oOut] + 0.587 * data[oOut + 1] + 0.114 * data[oOut + 2];
+    const delta = lumIn - lumOut;
 
-    const lIdx = (py * width + lx) * 4;
-    const rIdx = (py * width + rx) * 4;
-    const lumL =
-      0.299 * data[lIdx] + 0.587 * data[lIdx + 1] + 0.114 * data[lIdx + 2];
-    const lumR =
-      0.299 * data[rIdx] + 0.587 * data[rIdx + 1] + 0.114 * data[rIdx + 2];
-    const spanX = Math.max(1, rx - lx);
-
-    for (let c = 0; c < size; c++) {
-      const px = x + c;
-      const a = alphas[r * size + c];
-      const idx = (py * width + px) * 4;
-      const lum =
-        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-
-      const t = Math.max(0, Math.min(1, (px - lx) / spanX));
-      const bgLum = lumL * (1 - t) + lumR * t;
-      const res = lum - bgLum;
-
-      sumR += res;
-      sumA += a;
-      sumR2 += res * res;
-      sumA2 += a * a;
-      sumRA += res * a;
-      n++;
-
-      if (a >= 0.28) {
-        coreCnt++;
-        coreResSum += res;
-        coreA += a;
-        if (Math.abs(lumL - lumR) > 38) coreDarkOutlier++;
-        if (lum > lumL + 1.5) leftBetter++;
-        if (lum > lumR + 1.5) rightBetter++;
-      }
+    qCnt[p.qi]++;
+    qDeltaSum[p.qi] += delta;
+    if (delta >= 1.8 && delta <= 48.0) {
+      qPos[p.qi]++;
     }
   }
 
-  if (coreCnt < 4 || n === 0 || coreDarkOutlier > coreCnt * 0.25) {
-    return { score: -1, estGain: 0.85 };
+  let minQRatio = 1.0;
+  let sumQRatio = 0;
+  let sumDelta = 0;
+  for (let q = 0; q < 4; q++) {
+    if (qCnt[q] === 0) return { score: 0, estGain: 0.85 };
+    const ratio = qPos[q] / qCnt[q];
+    const meanD = qDeltaSum[q] / qCnt[q];
+    if (meanD < 2.0 || meanD > 45.0) return { score: 0, estGain: 0.85 };
+    if (ratio < minQRatio) minQRatio = ratio;
+    sumQRatio += ratio;
+    sumDelta += meanD;
   }
-  const coreResMean = coreResSum / coreCnt;
-  if (
-    coreResMean < 2.4 ||
-    leftBetter < coreCnt * 0.65 ||
-    rightBetter < coreCnt * 0.65
-  ) {
+
+  const avgQRatio = sumQRatio * 0.25;
+  if (minQRatio < 0.60 || avgQRatio < 0.74) {
     return { score: 0, estGain: 0.85 };
   }
 
-  const meanR = sumR / n;
-  const meanA = sumA / n;
-  const varR = Math.max(0, sumR2 / n - meanR * meanR);
-  const varA = Math.max(0, sumA2 / n - meanA * meanA);
-  if (varR < 0.4 || varA < 1e-5) {
-    return { score: 0, estGain: 0.85 };
-  }
-
-  const ncc = (sumRA / n - meanR * meanA) / Math.sqrt(varR * varA);
-  if (ncc < 0.34) {
-    return { score: 0, estGain: 0.85 };
-  }
-
-  const meanCoreA = coreA / coreCnt;
-  const estGain = Math.max(
-    0.65,
-    Math.min(1.30, coreResMean / (meanCoreA * 48))
-  );
-  return { score: ncc, estGain };
+  const meanDelta = sumDelta * 0.25;
+  // Slightly prefer full star box size over cropped inner sub-boxes
+  const sizeBonus = Math.min(1.08, Math.pow(size / 28.0, 0.12));
+  const score = avgQRatio * minQRatio * sizeBonus;
+  const estGain = Math.max(0.80, Math.min(1.25, meanDelta / 15.0));
+  return { score, estGain };
 }
 
 export function detectWatermarkCandidate(
@@ -1161,6 +1323,7 @@ export function detectWatermarkCandidate(
     candidateSizes.add(s);
   }
   if (32 >= minSize && 32 <= maxSize) candidateSizes.add(32);
+  if (34 >= minSize && 34 <= maxSize) candidateSizes.add(34);
   if (48 >= minSize && 48 <= maxSize) candidateSizes.add(48);
   if (64 >= minSize && 64 <= maxSize) candidateSizes.add(64);
   if (96 >= minSize && 96 <= maxSize) candidateSizes.add(96);
@@ -1218,26 +1381,37 @@ export function detectWatermarkCandidate(
     }
   }
 
-  // Stage 1B: If standard star scan missed a star straddling a high-contrast wall/floor edge,
-  // run the Row-Residual Star Scanner across the bottom-right region!
-  if (!best || best.score < 0.12) {
+  // Stage 1B: Curved-Boundary Normal Star Scanner for stars straddling a high-contrast wall/floor edge
+  if (!best || best.score < 0.60) {
     const minStarSize = pillMatch.found
-      ? Math.max(22, Math.round(pillMatch.w * 1.1))
+      ? Math.max(24, Math.round(pillMatch.w * 1.15))
       : minSize;
     const maxStarSize = pillMatch.found
       ? Math.min(maxSize, Math.round(pillMatch.w * 1.75))
       : maxSize;
     for (const s of candidateSizes) {
       if (s < minStarSize || s > maxStarSize) continue;
-      const searchX0 = Math.max(4, width - Math.round(minDim * 0.34));
+      const searchX0 = Math.max(
+        4,
+        Math.min(
+          width - Math.round(minDim * 0.44),
+          pillMatch.found ? pillMatch.x - Math.round(pillMatch.w * 3.6) : width
+        )
+      );
       const searchX1 = pillMatch.found
         ? Math.min(width - s - 4, pillMatch.x)
         : width - s - 4;
-      const searchY0 = Math.max(4, height - Math.round(minDim * 0.34));
+      const searchY0 = Math.max(
+        4,
+        Math.min(
+          height - Math.round(minDim * 0.44),
+          pillMatch.found ? pillMatch.y - Math.round(pillMatch.h * 4.8) : height
+        )
+      );
       const searchY1 = pillMatch.found
         ? Math.min(height - s - 4, pillMatch.y)
         : height - s - 4;
-      const step = Math.max(2, Math.round(minDim * 0.008));
+      const step = Math.max(2, Math.round(minDim * 0.006));
 
       for (let sy = searchY0; sy <= searchY1; sy += step) {
         for (let sx = searchX0; sx <= searchX1; sx += step) {
@@ -1249,7 +1423,7 @@ export function detectWatermarkCandidate(
             bgImg,
             { x: sx, y: sy, size: s }
           );
-          if (rMatch.score >= 0.34 && (!best || rMatch.score > best.score)) {
+          if (rMatch.score >= 0.45 && (!best || rMatch.score > best.score)) {
             best = {
               x: sx,
               y: sy,
@@ -1272,8 +1446,11 @@ export function detectWatermarkCandidate(
   // Stage 2: 1-Pixel Fine Alignment around the best star candidate
   if (best && best.score > 0.06) {
     const fineRadius = Math.max(4, marginStep);
+    const minFineSize = pillMatch.found
+      ? Math.max(24, Math.round(pillMatch.w * 1.15))
+      : 14;
     for (let ds = -3; ds <= 3; ds++) {
-      const testSize = Math.max(14, best.size + ds);
+      const testSize = Math.max(minFineSize, best.size + ds);
       for (let dy = -fineRadius; dy <= fineRadius; dy++) {
         for (let dx = -fineRadius; dx <= fineRadius; dx++) {
           const tx = width - (width - best.x - best.size) - testSize + dx;
@@ -1284,12 +1461,22 @@ export function detectWatermarkCandidate(
             y: ty,
             size: testSize,
           });
-          if (res.score > refScore) {
-            refScore = res.score;
+          const curved = evaluateRowResidualStarMatch(
+            imageData,
+            width,
+            height,
+            bgImg,
+            { x: tx, y: ty, size: testSize }
+          );
+          const combinedScore = Math.max(res.score, curved.score);
+          const combinedGain =
+            curved.score > res.score ? curved.estGain : res.estGain;
+          if (combinedScore > refScore) {
+            refScore = combinedScore;
             refX = tx;
             refY = ty;
             refSize = testSize;
-            refGain = res.estGain;
+            refGain = combinedGain;
           }
         }
       }
@@ -1327,7 +1514,7 @@ export function detectWatermarkCandidate(
         : `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
       offsetX: boxX - base.x,
       offsetY: boxY - base.y,
-      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
+      sizeScale: Math.max(0.15, Math.min(2.8, exactScale)),
       gain: 1.0,
       mode: 'ai_pill',
       secondaryMark,
@@ -1343,7 +1530,7 @@ export function detectWatermarkCandidate(
       name: `Gemini & Nano Banana Star (${refSize}px Locked)`,
       offsetX: refX - base.x,
       offsetY: refY - base.y,
-      sizeScale: Math.max(0.4, Math.min(2.8, exactScale)),
+      sizeScale: Math.max(0.15, Math.min(2.8, exactScale)),
       gain: Number(refGain.toFixed(3)),
       mode: 'gemini',
     };
@@ -1386,6 +1573,7 @@ export function detectVideoWatermarkCandidate(
     candidateSizes.add(s);
   }
   if (32 >= minSize && 32 <= maxSize) candidateSizes.add(32);
+  if (34 >= minSize && 34 <= maxSize) candidateSizes.add(34);
   if (48 >= minSize && 48 <= maxSize) candidateSizes.add(48);
   if (64 >= minSize && 64 <= maxSize) candidateSizes.add(64);
   if (96 >= minSize && 96 <= maxSize) candidateSizes.add(96);
@@ -1443,25 +1631,37 @@ export function detectVideoWatermarkCandidate(
     }
   }
 
-  // Stage 1B: Row-Residual Star Scanner for video frames where the corner star straddles a high-contrast scene edge
-  if (!best || best.score < 0.12) {
+  // Stage 1B: Curved-Boundary Normal Star Scanner for video frames where the corner star straddles a high-contrast scene edge
+  if (!best || best.score < 0.60) {
     const minStarSize = pillMatch.found
-      ? Math.max(22, Math.round(pillMatch.w * 1.1))
+      ? Math.max(24, Math.round(pillMatch.w * 1.15))
       : minSize;
     const maxStarSize = pillMatch.found
       ? Math.min(maxSize, Math.round(pillMatch.w * 1.75))
       : maxSize;
     for (const s of candidateSizes) {
       if (s < minStarSize || s > maxStarSize) continue;
-      const searchX0 = Math.max(4, width - Math.round(minDim * 0.34));
+      const searchX0 = Math.max(
+        4,
+        Math.min(
+          width - Math.round(minDim * 0.44),
+          pillMatch.found ? pillMatch.x - Math.round(pillMatch.w * 3.6) : width
+        )
+      );
       const searchX1 = pillMatch.found
         ? Math.min(width - s - 4, pillMatch.x)
         : width - s - 4;
-      const searchY0 = Math.max(4, height - Math.round(minDim * 0.34));
+      const searchY0 = Math.max(
+        4,
+        Math.min(
+          height - Math.round(minDim * 0.44),
+          pillMatch.found ? pillMatch.y - Math.round(pillMatch.h * 4.8) : height
+        )
+      );
       const searchY1 = pillMatch.found
         ? Math.min(height - s - 4, pillMatch.y)
         : height - s - 4;
-      const step = Math.max(2, Math.round(minDim * 0.008));
+      const step = Math.max(2, Math.round(minDim * 0.006));
 
       for (let sy = searchY0; sy <= searchY1; sy += step) {
         for (let sx = searchX0; sx <= searchX1; sx += step) {
@@ -1473,7 +1673,7 @@ export function detectVideoWatermarkCandidate(
             bgImg,
             { x: sx, y: sy, size: s }
           );
-          if (rMatch.score >= 0.34 && (!best || rMatch.score > best.score)) {
+          if (rMatch.score >= 0.45 && (!best || rMatch.score > best.score)) {
             best = {
               x: sx,
               y: sy,
@@ -1495,8 +1695,11 @@ export function detectVideoWatermarkCandidate(
 
   if (best && best.score > 0.06) {
     const fineRadius = Math.max(4, marginStep);
+    const minFineSize = pillMatch.found
+      ? Math.max(24, Math.round(pillMatch.w * 1.15))
+      : 14;
     for (let ds = -3; ds <= 3; ds++) {
-      const testSize = Math.max(14, best.size + ds);
+      const testSize = Math.max(minFineSize, best.size + ds);
       for (let dy = -fineRadius; dy <= fineRadius; dy++) {
         for (let dx = -fineRadius; dx <= fineRadius; dx++) {
           const tx = width - (width - best.x - best.size) - testSize + dx;
@@ -1507,12 +1710,22 @@ export function detectVideoWatermarkCandidate(
             y: ty,
             size: testSize,
           });
-          if (res.score > refScore) {
-            refScore = res.score;
+          const curved = evaluateRowResidualStarMatch(
+            imageData,
+            width,
+            height,
+            bgImg,
+            { x: tx, y: ty, size: testSize }
+          );
+          const combinedScore = Math.max(res.score, curved.score);
+          const combinedGain =
+            curved.score > res.score ? curved.estGain : res.estGain;
+          if (combinedScore > refScore) {
+            refScore = combinedScore;
             refX = tx;
             refY = ty;
             refSize = testSize;
-            refGain = res.estGain;
+            refGain = combinedGain;
           }
         }
       }
@@ -1547,7 +1760,7 @@ export function detectVideoWatermarkCandidate(
         : `Flow AI Pill Badge (${pillMatch.w}×${pillMatch.h}px Locked)`,
       offsetX: boxX - veoBase.x,
       offsetY: boxY - veoBase.y,
-      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
+      sizeScale: Math.max(0.15, Math.min(2.8, exactScale)),
       gain: 1.0,
       mode: 'ai_pill',
       secondaryMark,
@@ -1563,7 +1776,7 @@ export function detectVideoWatermarkCandidate(
       name: `Gemini & Google Flow Star (${refSize}px Locked)`,
       offsetX: refX - veoBase.x,
       offsetY: refY - veoBase.y,
-      sizeScale: Math.max(0.35, Math.min(2.8, exactScale)),
+      sizeScale: Math.max(0.15, Math.min(2.8, exactScale)),
       gain: Number(refGain.toFixed(3)),
       mode: 'veo',
     };
