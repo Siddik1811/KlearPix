@@ -1072,7 +1072,11 @@ export function evaluateCandidateMatch(
   if (dN < 0.8 || dS < 0.8 || dW < 0.8 || dE < 0.8) {
     return { score: 0, variance: 0, estGain: 0.85 };
   }
-  if (dN > 55 || dS > 55 || dW > 55 || dE > 55) {
+  const aN = dN / Math.max(12, 255 - sampleLum(cx, cy - rOut));
+  const aS = dS / Math.max(12, 255 - sampleLum(cx, cy + rOut));
+  const aW = dW / Math.max(12, 255 - sampleLum(cx - rOut, cy));
+  const aE = dE / Math.max(12, 255 - sampleLum(cx + rOut, cy));
+  if (aN > 0.74 || aS > 0.74 || aW > 0.74 || aE > 0.74) {
     return { score: 0, variance: 0, estGain: 0.85 };
   }
 
@@ -1174,13 +1178,14 @@ export function evaluateCandidateMatch(
     return { score: 0, variance: varL, estGain: 0.85 };
   }
 
-  // Condition 4: 4-Quadrant Curved Concave Boundary Verification
-  // Rejects false positives on rectangular table/floor corners (where 1-2 quadrants have negative or >55 LSB steps across the curved star contour).
+  // Condition 4: 4-Quadrant Curved Concave Boundary Verification (Physics-Normalized Effective Alpha)
+  // Works on bright, medium, AND pitch-black backgrounds while rejecting opaque object/table corners!
   const { contourPts } = template;
   if (contourPts.length >= 16) {
     const cPos = [0, 0, 0, 0];
     const cCnt = [0, 0, 0, 0];
     const cDelta = [0, 0, 0, 0];
+    const cAlpha = [0, 0, 0, 0];
     for (let i = 0; i < contourPts.length; i++) {
       const p = contourPts[i];
       const ix1 = Math.max(0, Math.min(width - 1, x + p.inX));
@@ -1194,15 +1199,18 @@ export function evaluateCandidateMatch(
       const lOut =
         0.299 * data[oOut] + 0.587 * data[oOut + 1] + 0.114 * data[oOut + 2];
       const d = lIn - lOut;
+      const effA = d / Math.max(12, 255 - lOut);
       cCnt[p.qi]++;
       cDelta[p.qi] += d;
-      if (d >= 1.5 && d <= 52.0) cPos[p.qi]++;
+      cAlpha[p.qi] += effA;
+      if (d >= 1.5 && effA <= 0.72) cPos[p.qi]++;
     }
     let validArcs = 0;
     for (let q = 0; q < 4; q++) {
       const rRatio = cCnt[q] > 0 ? cPos[q] / cCnt[q] : 0;
       const mD = cCnt[q] > 0 ? cDelta[q] / cCnt[q] : 0;
-      if (rRatio < 0.28 || mD < 0.8 || mD > 55.0) {
+      const mA = cCnt[q] > 0 ? cAlpha[q] / cCnt[q] : 0;
+      if (rRatio < 0.28 || mD < 0.8 || mA > 0.74) {
         return { score: 0, variance: varL, estGain: 0.85 };
       }
       if (rRatio >= 0.48 && mD >= 1.5) validArcs++;
@@ -1225,7 +1233,7 @@ export function evaluateCandidateMatch(
 /**
  * Evaluates a 4-pointed star candidate using 4-Quadrant Curved Concave Boundary Normal Steps.
  * Detects semi-transparent stars even when a sharp two-tone wall/floor edge cuts right through the star
- * (e.g. a 30-36px Gemini star placed above-left of a Flow "AI" pill badge).
+ * (e.g. a 30-36px Gemini star placed above-left of a Flow "AI" pill badge) or on pitch-black backgrounds.
  * Because each inward normal steps only ~4px across the 4 concave boundary arcs (NW, NE, SW, SE),
  * both samples lie on the same side of any straight scene edge in all 4 quadrants.
  */
@@ -1249,6 +1257,7 @@ function evaluateRowResidualStarMatch(
   const qPos = [0, 0, 0, 0];
   const qCnt = [0, 0, 0, 0];
   const qDeltaSum = [0, 0, 0, 0];
+  const qAlphaSum = [0, 0, 0, 0];
 
   for (let i = 0; i < contourPts.length; i++) {
     const p = contourPts[i];
@@ -1264,25 +1273,28 @@ function evaluateRowResidualStarMatch(
     const lumOut =
       0.299 * data[oOut] + 0.587 * data[oOut + 1] + 0.114 * data[oOut + 2];
     const delta = lumIn - lumOut;
+    const effA = delta / Math.max(12, 255 - lumOut);
 
     qCnt[p.qi]++;
     qDeltaSum[p.qi] += delta;
-    if (delta >= 1.8 && delta <= 48.0) {
+    qAlphaSum[p.qi] += effA;
+    if (delta >= 1.8 && effA <= 0.72) {
       qPos[p.qi]++;
     }
   }
 
   let minQRatio = 1.0;
   let sumQRatio = 0;
-  let sumDelta = 0;
+  let sumAlpha = 0;
   for (let q = 0; q < 4; q++) {
     if (qCnt[q] === 0) return { score: 0, estGain: 0.85 };
     const ratio = qPos[q] / qCnt[q];
     const meanD = qDeltaSum[q] / qCnt[q];
-    if (meanD < 2.0 || meanD > 45.0) return { score: 0, estGain: 0.85 };
+    const meanA = qAlphaSum[q] / qCnt[q];
+    if (meanD < 2.0 || meanA > 0.72) return { score: 0, estGain: 0.85 };
     if (ratio < minQRatio) minQRatio = ratio;
     sumQRatio += ratio;
-    sumDelta += meanD;
+    sumAlpha += meanA;
   }
 
   const avgQRatio = sumQRatio * 0.25;
@@ -1290,11 +1302,11 @@ function evaluateRowResidualStarMatch(
     return { score: 0, estGain: 0.85 };
   }
 
-  const meanDelta = sumDelta * 0.25;
+  const meanEffAlpha = sumAlpha * 0.25;
   // Slightly prefer full star box size over cropped inner sub-boxes
   const sizeBonus = Math.min(1.08, Math.pow(size / 28.0, 0.12));
   const score = avgQRatio * minQRatio * sizeBonus;
-  const estGain = Math.max(0.80, Math.min(1.25, meanDelta / 15.0));
+  const estGain = Math.max(0.75, Math.min(1.25, meanEffAlpha / 0.36));
   return { score, estGain };
 }
 
@@ -1869,22 +1881,10 @@ export class WatermarkEngine {
       height
     );
 
-    // ONLY apply CMOS LSB dither when the user explicitly uses Tab 5 (No-AI-Tag Shield).
-    // In Tab 1 & Tab 2 (Watermark Remover), keep 100% of non-watermark pixels bit-identical
-    // so PNG/JPEG/WebP compression ratio and original file size (e.g. 8.14 MB) never bloat!
-    if (aiTagStealthShield) {
-      applyCmosSensorLsbNeutralizer(workingData);
-    }
-
-    const baseCanvas = document.createElement('canvas');
-    baseCanvas.width = width;
-    baseCanvas.height = height;
-    const ctx = baseCanvas.getContext('2d')!;
-    ctx.putImageData(workingData, 0, 0);
-
-    // Unblend corner Gemini Star AND/OR reconstruct Flow "AI" Pill Badge inside the corner ROI
+    // 1. Unblend corner Gemini Star AND/OR reconstruct Flow "AI" Pill Badge on exact original pixels FIRST
+    // so bilateral background estimation and inverse-alpha gain calibration see un-dithered pixel precision.
     if (removeWatermarkEnabled) {
-      // 1. If a secondary watermark was detected (e.g. Gemini Star alongside Flow "AI" Pill Badge), remove it first!
+      // 1a. If a secondary watermark was detected (e.g. Gemini Star alongside Flow "AI" Pill Badge), remove it first!
       if (opts.secondaryMark) {
         const sec = opts.secondaryMark;
         const secTemplate = sec.size <= 56 ? this.bg48 : this.bg96;
@@ -1904,8 +1904,6 @@ export class WatermarkEngine {
           base,
           secOpts
         );
-        ctx.putImageData(secPatch, secRoi.x, secRoi.y);
-        // Sync workingData so if primary & secondary ROIs slightly overlap, primary sees the cleaned pixels
         for (let r = 0; r < secRoi.height; r++) {
           const dstOff = ((secRoi.y + r) * width + secRoi.x) * 4;
           const srcOff = r * secRoi.width * 4;
@@ -1916,7 +1914,7 @@ export class WatermarkEngine {
         }
       }
 
-      // 2. Remove primary watermark (Flow "AI" Pill Badge or primary Gemini Star)
+      // 1b. Remove primary watermark (Flow "AI" Pill Badge or primary Gemini Star)
       const templateImg = wm.size <= 56 ? this.bg48 : this.bg96;
       const { patch, roi } = cleanFrame(
         templateImg,
@@ -1926,8 +1924,29 @@ export class WatermarkEngine {
         base,
         opts
       );
-      ctx.putImageData(patch, roi.x, roi.y);
+      for (let r = 0; r < roi.height; r++) {
+        const dstOff = ((roi.y + r) * width + roi.x) * 4;
+        const srcOff = r * roi.width * 4;
+        workingData.data.set(
+          patch.data.subarray(srcOff, srcOff + roi.width * 4),
+          dstOff
+        );
+      }
     }
+
+    // 2. Apply CMOS LSB dither AFTER watermark removal when using Tab 5 (No-AI-Tag Shield)
+    // so the cleaned corner shares the exact same uniform ±1 LSB sensor noise floor as the rest of the image.
+    // In Tab 1 & Tab 2 (Watermark Remover), keep 100% of non-watermark pixels bit-identical
+    // so PNG/JPEG/WebP compression ratio and original file size (e.g. 8.14 MB) never bloat!
+    if (aiTagStealthShield) {
+      applyCmosSensorLsbNeutralizer(workingData);
+    }
+
+    const baseCanvas = document.createElement('canvas');
+    baseCanvas.width = width;
+    baseCanvas.height = height;
+    const ctx = baseCanvas.getContext('2d')!;
+    ctx.putImageData(workingData, 0, 0);
 
     let targetCanvas = baseCanvas;
     const outWidth = Math.round(width * scaleFactor);
