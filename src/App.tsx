@@ -25,6 +25,7 @@ import {
   FileSpreadsheet,
   Maximize2,
   Zap,
+  Eye,
 } from 'lucide-react';
 import {
   WatermarkEngine,
@@ -237,6 +238,14 @@ export default function App() {
     useState<AiSignatureReport | null>(null);
   const [cleanAiReport, setCleanAiReport] =
     useState<AiSignatureReport | null>(null);
+  const [imgDetectedMatch, setImgDetectedMatch] = useState<{
+    found: boolean;
+    name: string;
+    score: number;
+  }>({ found: false, name: '', score: 0 });
+  const [vidDetectedMatch, setVidDetectedMatch] = useState<boolean>(false);
+  const [autoRemoveWatermarkInShield, setAutoRemoveWatermarkInShield] =
+    useState<boolean>(true);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bulkInputRef = useRef<HTMLInputElement | null>(null);
@@ -336,6 +345,8 @@ export default function App() {
       setCleanVideoOutput(null);
       setSourceAiReport(null);
       setCleanAiReport(null);
+      setImgDetectedMatch({ found: false, name: '', score: 0 });
+      setVidDetectedMatch(false);
       setVidProgress({ progress: 0, stage: '' });
     } else {
       if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
@@ -345,6 +356,7 @@ export default function App() {
       setCleanVideoOutput(null);
       setSourceAiReport(null);
       setCleanAiReport(null);
+      setVidDetectedMatch(false);
       setVidProgress({ progress: 0, stage: '' });
     }
   };
@@ -400,18 +412,22 @@ export default function App() {
       const fullData = ctx.getImageData(0, 0, width, height);
       setImageBitmapData(fullData);
 
-      if (imgEngine) {
-        const det = detectWatermarkCandidate(fullData, width, height, imgEngine.bg96);
-        setImgTuner({
-          gain: det.gain,
-          offsetX: det.offsetX,
-          offsetY: det.offsetY,
-          sizeScale: det.sizeScale,
-          polarity: 'white',
-          mode: det.mode || 'gemini',
-          secondaryMark: det.secondaryMark,
-        });
-      }
+      const activeEngine = imgEngine || (await WatermarkEngine.create());
+      const det = detectWatermarkCandidate(fullData, width, height, activeEngine.bg96);
+      setImgDetectedMatch({
+        found: det.matchFound,
+        name: det.name,
+        score: det.score,
+      });
+      setImgTuner({
+        gain: det.gain,
+        offsetX: det.offsetX,
+        offsetY: det.offsetY,
+        sizeScale: det.sizeScale,
+        polarity: 'white',
+        mode: det.mode || 'gemini',
+        secondaryMark: det.secondaryMark,
+      });
     },
     [imgEngine, sourcePreviewUrl]
   );
@@ -604,6 +620,7 @@ export default function App() {
         }
 
         if (bestDet) {
+          setVidDetectedMatch(bestDet.matchFound);
           setVidDetectedLabel(bestDet.name);
           setVidTuner({
             gain: bestDet.gain,
@@ -615,6 +632,8 @@ export default function App() {
             secondaryMark: bestDet.secondaryMark,
             manualOverride: false,
           });
+        } else {
+          setVidDetectedMatch(false);
         }
       } catch (err) {
         console.error(err);
@@ -698,14 +717,21 @@ export default function App() {
       setIsImageProcessing(true);
       try {
         let activeOpts = customTuner || imgTuner;
+        let detectedWmFound = imgDetectedMatch.found;
         // If user hasn't opened manual Fine-Tune sliders, verify auto-detection on current bitmap
-        if (!customTuner && !showFineTune && mode !== 'aitag_shield') {
+        if (!customTuner && !showFineTune) {
           const det = detectWatermarkCandidate(
             imageBitmapData,
             imgDimensions.width,
             imgDimensions.height,
             imgEngine.bg96
           );
+          detectedWmFound = det.matchFound;
+          setImgDetectedMatch({
+            found: det.matchFound,
+            name: det.name,
+            score: det.score,
+          });
           activeOpts = {
             gain: det.gain,
             offsetX: det.offsetX,
@@ -719,11 +745,16 @@ export default function App() {
         }
         const activeMime = customMime || exportMime;
         const activeScale = customScale || exportScale;
-        // CRITICAL: In No-AI-Tag Shield (mode === 'aitag_shield'), NEVER unblend the corner watermark
-        // so clean images without a Gemini star never get a reverse star stamped in the corner!
+        // CRITICAL SAFETY RULE for Mode 5 (No-AI-Tag Shield):
+        // ONLY erase a corner watermark when autoRemoveWatermarkInShield is enabled AND
+        // a real Gemini Star / Flow "AI" Badge was positively detected (detectedWmFound === true).
+        // If NO visible watermark is present, keep corner pixels 100% untouched so clean photos
+        // NEVER get a reverse ghost star stamped in the corner!
         const shouldRemoveWm =
           mode === 'aitag_shield'
-            ? false
+            ? removeWmOverride !== undefined
+              ? removeWmOverride
+              : autoRemoveWatermarkInShield && detectedWmFound
             : removeWmOverride !== undefined
             ? removeWmOverride
             : true;
@@ -778,14 +809,17 @@ export default function App() {
       imageFile,
       imgDimensions,
       imgTuner,
+      imgDetectedMatch.found,
+      autoRemoveWatermarkInShield,
       exportMime,
       exportScale,
       stripAiMetadata,
+      showFineTune,
       mode,
     ]
   );
 
-  // Re-render Clean Image automatically when user changes Format, Scale, or Fine-Tune sliders after processing
+  // Re-render Clean Image automatically when user changes Format, Scale, Shield Toggle, or Fine-Tune sliders after processing
   useEffect(() => {
     if (!cleanImageOutput || !imgEngine || !imageBitmapData || !imageFile) {
       return;
@@ -795,11 +829,13 @@ export default function App() {
         imgTuner,
         exportMime,
         exportScale,
-        mode === 'aitag_shield' ? false : true
+        mode === 'aitag_shield'
+          ? autoRemoveWatermarkInShield && imgDetectedMatch.found
+          : true
       );
     }, 100);
     return () => clearTimeout(timer);
-  }, [imgTuner, exportMime, exportScale, mode]);
+  }, [imgTuner, exportMime, exportScale, mode, autoRemoveWatermarkInShield]);
 
   // IDEA #2: Run Bulk Photo Watermark Removal
   const runBulkWatermarkRemoval = async () => {
@@ -941,13 +977,15 @@ export default function App() {
     const activeUpscale: VideoUpscaleTarget =
       pipelineMode === 'enhance' ? upscaleTarget : 'native';
 
-    // CRITICAL: In No-AI-Tag Shield (pipelineMode === 'aitag_shield'), NEVER unblend the corner watermark
-    // so clean videos without a Gemini/Veo star never get a reverse star stamped in the corner!
+    // CRITICAL SAFETY RULE for Mode 5 (No-AI-Tag Shield):
+    // Only erase a video corner watermark if autoRemoveWatermarkInShield is ON AND a real
+    // Gemini/Veo star or Flow AI badge was positively detected (vidDetectedMatch === true).
+    // Clean videos without a watermark stay 100% untouched in the corner!
     const shouldRemoveWm =
       pipelineMode === 'enhance'
         ? alsoRemoveWatermarkInEnhancer
         : pipelineMode === 'aitag_shield'
-        ? false
+        ? autoRemoveWatermarkInShield && vidDetectedMatch
         : true;
 
     try {
@@ -2864,7 +2902,7 @@ export default function App() {
                     Upload Any AI Photo or Video to Strip Hidden AI Detection Tags
                   </h2>
                   <p className="text-sm text-slate-500 mt-1.5 max-w-lg mx-auto">
-                    100% untouched corner pixels (never adds any ghost watermark) while wiping binary C2PA/JUMBF manifests, XMP/IPTC tags, MP4 uuid atoms, and injecting a genuine Apple iPhone 16 Pro EXIF profile.
+                    Wipes binary C2PA/JUMBF manifests, XMP/IPTC tags, and MP4 uuid atoms, injects a genuine Apple iPhone 16 Pro EXIF profile, and automatically erases any detected Gemini Star or Flow &quot;AI&quot; watermark (while leaving clean corners 100% untouched).
                   </p>
                   <div className="mt-6 inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-amber-600 group-hover:bg-amber-700 text-white font-display font-bold text-sm shadow-sm transition-colors">
                     <Upload className="w-4 h-4" />
@@ -2900,10 +2938,10 @@ export default function App() {
                   </div>
                   <div className="p-3.5 rounded-2xl bg-amber-50/50 border border-amber-200/70">
                     <div className="text-xs font-bold text-slate-900">
-                      04. 100% Untouched Corners
+                      04. Smart Auto Watermark Erase
                     </div>
                     <p className="text-[11px] text-slate-600 mt-0.5">
-                      Never runs corner star unblending—clean photos and videos stay 100% free of any ghost mark.
+                      Auto-detects & cleanly erases Gemini Star or Flow AI badges if found—clean corners stay 100% untouched.
                     </p>
                   </div>
                 </div>
@@ -2922,12 +2960,29 @@ export default function App() {
                       </p>
                       <p className="text-xs text-slate-500 tabular-nums">
                         Photo · {imgDimensions.width} × {imgDimensions.height} px ·{' '}
-                        {(imageFile.size / 1024).toFixed(1)} KB · Corner Pixels 100% Untouched
+                        {(imageFile.size / 1024).toFixed(1)} KB ·{' '}
+                        {imgDetectedMatch.found
+                          ? `Detected: ${imgDetectedMatch.name}`
+                          : 'No Visible Corner Watermark (100% Untouched Corners)'}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {cleanImageOutput && (
+                      <button
+                        type="button"
+                        onClick={() => setShowImageCompare((v) => !v)}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                          showImageCompare
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>{showImageCompare ? 'Viewing Original' : 'Compare Original'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
@@ -2949,23 +3004,71 @@ export default function App() {
                 {/* Image Preview */}
                 <div className="relative rounded-2xl bg-slate-950/5 border border-slate-200/80 p-3 flex items-center justify-center min-h-[280px] max-h-[480px] overflow-hidden">
                   <img
-                    src={cleanImageOutput ? cleanImageOutput.url : sourcePreviewUrl}
+                    src={
+                      cleanImageOutput && !showImageCompare
+                        ? cleanImageOutput.url
+                        : sourcePreviewUrl
+                    }
                     alt="AI Shield Preview"
                     className="max-w-full max-h-[440px] w-auto h-auto object-contain rounded-xl shadow-xs"
                   />
                   <div className="absolute top-5 left-5">
-                    {cleanImageOutput ? (
+                    {cleanImageOutput && !showImageCompare ? (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold shadow-sm">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        C2PA/XMP Wiped + iPhone 16 Pro EXIF Injected · Ready for Instagram/YT
+                        {autoRemoveWatermarkInShield && imgDetectedMatch.found
+                          ? 'Watermark Erased + C2PA Wiped + iPhone 16 Pro EXIF · Ready'
+                          : 'C2PA/XMP Wiped + iPhone 16 Pro EXIF Injected · Ready'}
+                      </span>
+                    ) : showImageCompare ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-900/85 text-white text-xs font-semibold">
+                        Original Uploaded Photo
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-900/80 text-white text-xs font-semibold">
-                        Original Photo Loaded (Corner Pixels Untouched)
+                        {imgDetectedMatch.found
+                          ? `Detected ${imgDetectedMatch.name} (Auto-Erase Ready)`
+                          : 'Original Photo Loaded (No Visible Watermark Found)'}
                       </span>
                     )}
                   </div>
                 </div>
+
+                {/* Smart Auto-Watermark Removal Toggle inside No-AI-Tag Shield */}
+                <label className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200/90 cursor-pointer select-none">
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="checkbox"
+                      checked={autoRemoveWatermarkInShield}
+                      onChange={(e) => setAutoRemoveWatermarkInShield(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded accent-amber-600 cursor-pointer"
+                    />
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                        <span>Auto-Remove Gemini Star / Flow &quot;AI&quot; Watermark (If Detected)</span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        {imgDetectedMatch.found
+                          ? `Detected ${imgDetectedMatch.name} — will cleanly erase it while stripping hidden AI tags.`
+                          : 'No visible Gemini Star or Flow AI badge detected on this photo — corner pixels will remain 100% untouched.'}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                      imgDetectedMatch.found && autoRemoveWatermarkInShield
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-white text-slate-600 border border-slate-200'
+                    }`}
+                  >
+                    {imgDetectedMatch.found
+                      ? autoRemoveWatermarkInShield
+                        ? 'Watermark Locked & Auto-Erase ON'
+                        : 'Watermark Ignored'
+                      : 'Clean Corner (Zero Touch)'}
+                  </span>
+                </label>
 
                 {/* Live Binary Forensic Inspection Report */}
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-2.5 text-xs">
@@ -3012,9 +3115,17 @@ export default function App() {
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
-                      <div className="text-[11px] text-slate-500">Corner Pixels & Quality</div>
+                      <div className="text-[11px] text-slate-500">Gemini / Flow Watermark</div>
                       <div className="font-bold text-emerald-700 mt-0.5">
-                        100% Original (Zero Logo Touch)
+                        {cleanImageOutput
+                          ? autoRemoveWatermarkInShield && imgDetectedMatch.found
+                            ? 'Cleanly Erased · Original Quality'
+                            : '100% Untouched Corners'
+                          : imgDetectedMatch.found
+                          ? autoRemoveWatermarkInShield
+                            ? 'Detected · Will Auto-Erase'
+                            : 'Detected · Skipped'
+                          : 'None Found (Zero Corner Touch)'}
                       </div>
                     </div>
                   </div>
@@ -3029,10 +3140,10 @@ export default function App() {
                       if (!isImageProcessing) {
                         recordMonetizedAction(false);
                         runImageWatermarkRemoval(
-                          imgTuner,
+                          undefined,
                           exportMime,
                           1,
-                          false
+                          undefined
                         );
                       }
                     }}
@@ -3045,13 +3156,19 @@ export default function App() {
                     {isImageProcessing ? (
                       <>
                         <Loader2 className="w-5 h-5 animate-spin" />
-                        <span>Scrubbing C2PA/SynthID & Injecting Camera EXIF...</span>
+                        <span>
+                          {autoRemoveWatermarkInShield && imgDetectedMatch.found
+                            ? 'Erasing Watermark, Scrubbing AI Tags & Injecting EXIF...'
+                            : 'Scrubbing C2PA/SynthID & Injecting Camera EXIF...'}
+                        </span>
                       </>
                     ) : (
                       <>
                         <ShieldCheck className="w-5 h-5" />
                         <span>
-                          Remove Hidden &quot;Made with AI&quot; Tag + Inject Camera EXIF
+                          {autoRemoveWatermarkInShield && imgDetectedMatch.found
+                            ? 'Remove AI Tags + Erase Detected Watermark & Inject EXIF'
+                            : 'Remove Hidden "Made with AI" Tag + Inject Camera EXIF'}
                         </span>
                       </>
                     )}
@@ -3064,11 +3181,16 @@ export default function App() {
                       </div>
                       <div>
                         <h3 className="font-display font-bold text-base text-slate-900">
-                          Hidden AI Tags Wiped & iPhone 16 Pro EXIF Injected!
+                          {autoRemoveWatermarkInShield && imgDetectedMatch.found
+                            ? 'Watermark Erased, AI Tags Wiped & iPhone EXIF Injected!'
+                            : 'Hidden AI Tags Wiped & iPhone 16 Pro EXIF Injected!'}
                         </h3>
                         <p className="text-xs text-slate-600">
                           {cleanImageOutput.formatLabel} ({cleanImageOutput.sizeKb} KB) ·{' '}
-                          {cleanImageOutput.outWidth}×{cleanImageOutput.outHeight}px · 100% Untouched Corners
+                          {cleanImageOutput.outWidth}×{cleanImageOutput.outHeight}px ·{' '}
+                          {autoRemoveWatermarkInShield && imgDetectedMatch.found
+                            ? 'Gemini/Flow Watermark Erased · Original Quality'
+                            : '100% Untouched Corners'}
                         </p>
                       </div>
                     </div>
@@ -3107,7 +3229,9 @@ export default function App() {
                         Video · {vidDimensions.width} × {vidDimensions.height} px
                         {vidDuration > 0 ? ` · ${vidDuration.toFixed(1)}s` : ''} ·{' '}
                         {videoFile ? `${(videoFile.size / (1024 * 1024)).toFixed(2)} MB · ` : ''}
-                        100% Untouched Corners & Original Quality
+                        {vidDetectedMatch
+                          ? `Detected: ${vidDetectedLabel}`
+                          : 'No Visible Corner Watermark (100% Untouched Corners)'}
                       </p>
                     </div>
                   </div>
@@ -3145,15 +3269,55 @@ export default function App() {
                     {cleanVideoOutput ? (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold shadow-sm">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        MP4 C2PA, uuid & udta Atoms Scrubbed ({cleanVideoOutput.sizeMb} MB Original Quality)
+                        {autoRemoveWatermarkInShield && vidDetectedMatch
+                          ? `Watermark Erased + C2PA/uuid Scrubbed (${cleanVideoOutput.sizeMb} MB)`
+                          : `MP4 C2PA, uuid & udta Atoms Scrubbed (${cleanVideoOutput.sizeMb} MB Original Quality)`}
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-900/80 text-white text-xs font-semibold">
-                        Original Video Loaded (Corner Pixels Untouched)
+                        {vidDetectedMatch
+                          ? `Detected ${vidDetectedLabel} (Auto-Erase Ready)`
+                          : 'Original Video Loaded (No Visible Watermark Found)'}
                       </span>
                     )}
                   </div>
                 </div>
+
+                {/* Smart Auto-Watermark Removal Toggle for Video inside No-AI-Tag Shield */}
+                <label className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200/90 cursor-pointer select-none">
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="checkbox"
+                      checked={autoRemoveWatermarkInShield}
+                      onChange={(e) => setAutoRemoveWatermarkInShield(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded accent-amber-600 cursor-pointer"
+                    />
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                        <span>Auto-Remove Gemini / Veo Star Watermark (If Detected)</span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        {vidDetectedMatch
+                          ? `Detected ${vidDetectedLabel} — will cleanly erase it while scrubbing MP4 C2PA/uuid atoms.`
+                          : 'No visible corner star detected in this video — corner pixels will stay 100% untouched.'}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                      vidDetectedMatch && autoRemoveWatermarkInShield
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-white text-slate-600 border border-slate-200'
+                    }`}
+                  >
+                    {vidDetectedMatch
+                      ? autoRemoveWatermarkInShield
+                        ? 'Watermark Locked & Auto-Erase ON'
+                        : 'Watermark Ignored'
+                      : 'Clean Corner (Zero Touch)'}
+                  </span>
+                </label>
 
                 {/* Live Binary Forensic Inspection Report for Video */}
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-2.5 text-xs">
@@ -3192,9 +3356,15 @@ export default function App() {
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
-                      <div className="text-[11px] text-slate-500">Corner Pixels & File MB</div>
+                      <div className="text-[11px] text-slate-500">Corner Watermark & MB</div>
                       <div className="font-bold text-emerald-700 mt-0.5">
-                        100% Untouched (Original MB)
+                        {cleanVideoOutput
+                          ? autoRemoveWatermarkInShield && vidDetectedMatch
+                            ? 'Erased (Original Quality & MB)'
+                            : '100% Untouched (Original MB)'
+                          : vidDetectedMatch && autoRemoveWatermarkInShield
+                          ? 'Detected · Will Auto-Erase'
+                          : 'None Found (Original MB)'}
                       </div>
                     </div>
                   </div>
@@ -3229,7 +3399,9 @@ export default function App() {
                         <>
                           <ShieldCheck className="w-5 h-5" />
                           <span>
-                            Remove Hidden &quot;Made with AI&quot; Tag from Video Now
+                            {autoRemoveWatermarkInShield && vidDetectedMatch
+                              ? 'Remove AI Tags + Erase Detected Video Watermark Now'
+                              : 'Remove Hidden "Made with AI" Tag from Video Now'}
                           </span>
                         </>
                       )}
@@ -3432,4 +3604,3 @@ export default function App() {
     </div>
   );
 }
-
