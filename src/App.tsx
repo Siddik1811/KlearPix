@@ -26,11 +26,14 @@ import {
   Maximize2,
   Zap,
   Eye,
+  Crosshair,
 } from 'lucide-react';
 import {
   WatermarkEngine,
   VideoWatermarkEngine,
   TunerOptions,
+  CustomWatermarkRegion,
+  WatermarkRemovalVerification,
   VideoEnhancePreset,
   VideoUpscaleTarget,
   AiSignatureReport,
@@ -54,6 +57,7 @@ import {
 } from './lib/securityAndMonetization';
 import { AdminPortal } from './components/AdminPortal';
 import { InfoSections } from './components/InfoSections';
+import { WatermarkBoxSelector } from './components/WatermarkBoxSelector';
 
 export type WorkspaceTab =
   | 'image'
@@ -182,7 +186,12 @@ export default function App() {
     formatLabel: string;
     outWidth: number;
     outHeight: number;
+    verification?: WatermarkRemovalVerification;
   } | null>(null);
+  const [imgCustomRegion, setImgCustomRegion] =
+    useState<CustomWatermarkRegion | null>(null);
+  const [showImgBoxSelector, setShowImgBoxSelector] = useState<boolean>(false);
+  const [imgRemovalGateMsg, setImgRemovalGateMsg] = useState<string>('');
   const [showImageCompare, setShowImageCompare] = useState<boolean>(false);
   const [showFineTune, setShowFineTune] = useState<boolean>(false);
 
@@ -222,7 +231,15 @@ export default function App() {
     outWidth?: number;
     outHeight?: number;
     bitrateMbps?: string;
+    detectedName?: string;
+    residualReductionPct?: number;
+    watermarkRemoved?: boolean;
   } | null>(null);
+  const [vidCustomRegion, setVidCustomRegion] =
+    useState<CustomWatermarkRegion | null>(null);
+  const [showVidBoxSelector, setShowVidBoxSelector] = useState<boolean>(false);
+  const [vidSampleFrameUrl, setVidSampleFrameUrl] = useState<string>('');
+  const [vidRemovalGateMsg, setVidRemovalGateMsg] = useState<string>('');
 
   // ---------------- VIDEO HD / 4K-STYLE ENHANCER (INSTAGRAM REELS BOOSTER) STATE ----------------
   const [enhancePreset, setEnhancePreset] =
@@ -327,6 +344,9 @@ export default function App() {
       setSourcePreviewUrl('');
       setImageBitmapData(null);
       setCleanImageOutput(null);
+      setImgCustomRegion(null);
+      setShowImgBoxSelector(false);
+      setImgRemovalGateMsg('');
     } else if (mode === 'bulk') {
       bulkItems.forEach((item) => {
         if (item.cleanUrl) URL.revokeObjectURL(item.cleanUrl);
@@ -341,9 +361,16 @@ export default function App() {
       setSourcePreviewUrl('');
       setImageBitmapData(null);
       setCleanImageOutput(null);
+      setImgCustomRegion(null);
+      setShowImgBoxSelector(false);
+      setImgRemovalGateMsg('');
       setVideoFile(null);
       setVideoPreviewUrl('');
       setCleanVideoOutput(null);
+      setVidCustomRegion(null);
+      setShowVidBoxSelector(false);
+      setVidSampleFrameUrl('');
+      setVidRemovalGateMsg('');
       setSourceAiReport(null);
       setCleanAiReport(null);
       setImgDetectedMatch({ found: false, name: '', score: 0 });
@@ -355,6 +382,10 @@ export default function App() {
       setVideoFile(null);
       setVideoPreviewUrl('');
       setCleanVideoOutput(null);
+      setVidCustomRegion(null);
+      setShowVidBoxSelector(false);
+      setVidSampleFrameUrl('');
+      setVidRemovalGateMsg('');
       setSourceAiReport(null);
       setCleanAiReport(null);
       setVidDetectedMatch(false);
@@ -369,6 +400,9 @@ export default function App() {
       setShowFineTune(false);
       setShowImageCompare(false);
       setCleanAiReport(null);
+      setImgCustomRegion(null);
+      setShowImgBoxSelector(false);
+      setImgRemovalGateMsg('');
       setCleanImageOutput((prev) => {
         if (prev?.url) URL.revokeObjectURL(prev.url);
         return null;
@@ -538,6 +572,10 @@ export default function App() {
     async (file: File) => {
       setErrorMessage('');
       setShowFineTune(false);
+      setVidCustomRegion(null);
+      setShowVidBoxSelector(false);
+      setVidSampleFrameUrl('');
+      setVidRemovalGateMsg('');
       setCleanVideoOutput((prev) => {
         if (prev?.url) URL.revokeObjectURL(prev.url);
         return null;
@@ -569,8 +607,8 @@ export default function App() {
 
       try {
         await new Promise<void>((resolve, reject) => {
-          video.onloadeddata = () => resolve();
-          video.onerror = () => reject(new Error('Could not read video stream.'));
+          video.addEventListener('loadeddata', () => resolve(), { once: true });
+          video.addEventListener('error', () => reject(new Error('Could not read video stream.')), { once: true });
         });
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
         setVidDuration(duration);
@@ -586,7 +624,6 @@ export default function App() {
         const ctx = offscreen.getContext('2d', { willReadFrequently: true })!;
 
         // Sample up to 6 timestamps across the video (10%..88%) and run Temporal Multi-Frame Consensus
-        // so moving scene clutter cancels out and the static Gemini / Veo / Flow corner watermark locks pixel-exact!
         const sampleTimes =
           duration > 0.8
             ? [
@@ -602,18 +639,58 @@ export default function App() {
             : [0];
 
         const sampledFrames: ImageData[] = [];
+        let brightestUrl = '';
+        let brightestLum = -1;
+
         for (const t of sampleTimes) {
           try {
-            video.currentTime = t;
             await new Promise<void>((r) => {
-              video.onseeked = () => r();
-              setTimeout(r, 350);
+              let settled = false;
+              const done = () => {
+                if (!settled) {
+                  settled = true;
+                  r();
+                }
+              };
+              const timer = setTimeout(done, 1500);
+              video.addEventListener(
+                'seeked',
+                () => {
+                  clearTimeout(timer);
+                  done();
+                },
+                { once: true }
+              );
+              video.currentTime = t;
             });
           } catch {
             // Ignore seek errors
           }
           ctx.drawImage(video, 0, 0, width, height);
-          sampledFrames.push(ctx.getImageData(0, 0, width, height));
+          const imgD = ctx.getImageData(0, 0, width, height);
+          sampledFrames.push(imgD);
+
+          // Save brightest non-black frame for manual drag-box overlay
+          let lumSum = 0;
+          let lumCnt = 0;
+          const d = imgD.data;
+          const stepPx = Math.max(16, Math.floor((width * height) / 4000));
+          for (let p = 0; p < d.length; p += stepPx * 4) {
+            lumSum += 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+            lumCnt++;
+          }
+          const avgLum = lumCnt > 0 ? lumSum / lumCnt : 0;
+          if (avgLum > brightestLum) {
+            brightestLum = avgLum;
+            try {
+              brightestUrl = offscreen.toDataURL('image/jpeg', 0.88);
+            } catch {
+              // Ignore dataURL error
+            }
+          }
+        }
+        if (brightestUrl) {
+          setVidSampleFrameUrl(brightestUrl);
         }
 
         const bestDet =
@@ -641,6 +718,7 @@ export default function App() {
           });
         } else {
           setVidDetectedMatch(false);
+          setVidDetectedLabel('No Auto-Match Found (Mark Box Manually)');
         }
       } catch (err) {
         console.error(err);
@@ -718,15 +796,22 @@ export default function App() {
       customTuner?: TunerOptions,
       customMime?: ImageFormatMime,
       customScale?: number,
-      removeWmOverride?: boolean
+      removeWmOverride?: boolean,
+      customRegionOverride?: CustomWatermarkRegion | null
     ) => {
       if (!imgEngine || !imageBitmapData || !imageFile) return;
       setIsImageProcessing(true);
+      setImgRemovalGateMsg('');
       try {
-        let activeOpts = customTuner || imgTuner;
-        let detectedWmFound = imgDetectedMatch.found;
-        // If user hasn't opened manual Fine-Tune sliders, verify auto-detection on current bitmap
-        if (!customTuner && !showFineTune) {
+        const activeCustomRegion =
+          customRegionOverride !== undefined ? customRegionOverride : imgCustomRegion;
+        let activeOpts: TunerOptions = customTuner
+          ? { ...customTuner }
+          : { ...imgTuner };
+        let detectedWmFound = imgDetectedMatch.found || Boolean(activeCustomRegion);
+
+        // If user hasn't marked a manual box or opened Fine-Tune sliders, verify auto-detection on current bitmap
+        if (!activeCustomRegion && !customTuner && !showFineTune) {
           const det = detectWatermarkCandidate(
             imageBitmapData,
             imgDimensions.width,
@@ -750,33 +835,75 @@ export default function App() {
           };
           setImgTuner(activeOpts);
         }
+
+        if (activeCustomRegion) {
+          activeOpts = {
+            ...activeOpts,
+            mode: activeCustomRegion.kind === 'patch' ? 'patch' : 'gemini',
+            customRegion: activeCustomRegion,
+          };
+        } else {
+          delete activeOpts.customRegion;
+        }
+
+        // STRICT DOWNLOAD GATE FOR MODE 1 (Photo Watermark Remover):
+        // Never silently export an untouched watermarked photo and pretend it was removed!
+        if (
+          mode === 'image' &&
+          !detectedWmFound &&
+          !activeCustomRegion &&
+          !showFineTune &&
+          removeWmOverride !== false
+        ) {
+          setCleanImageOutput((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return null;
+          });
+          setShowImgBoxSelector(true);
+          setImgRemovalGateMsg(
+            'Auto-scan could not lock the watermark with high confidence. Drag a box directly over the watermark below (choose "Gemini Star" or "Logo / Text Patch") and click Remove again — download unlocks once removal is verified.'
+          );
+          return;
+        }
+
         const activeMime = customMime || exportMime;
         const activeScale = customScale || exportScale;
-        // CRITICAL SAFETY RULE for Mode 5 (No-AI-Tag Shield):
-        // ONLY erase a corner watermark when autoRemoveWatermarkInShield is enabled AND
-        // a real Gemini Star / Flow "AI" Badge was positively detected (detectedWmFound === true).
-        // If NO visible watermark is present, keep corner pixels 100% untouched so clean photos
-        // NEVER get a reverse ghost star stamped in the corner!
         const shouldRemoveWm =
           mode === 'aitag_shield'
             ? removeWmOverride !== undefined
               ? removeWmOverride
-              : autoRemoveWatermarkInShield && detectedWmFound
+              : autoRemoveWatermarkInShield && (detectedWmFound || Boolean(activeCustomRegion))
             : removeWmOverride !== undefined
             ? removeWmOverride
             : true;
 
-        const { blob, url, outWidth, outHeight } = await imgEngine.exportCleanImage(
-          imageBitmapData,
-          imgDimensions.width,
-          imgDimensions.height,
-          activeOpts,
-          activeMime,
-          activeScale,
-          shouldRemoveWm,
-          mode === 'aitag_shield',
-          imageFile.size
-        );
+        const { blob, url, outWidth, outHeight, verification } =
+          await imgEngine.exportCleanImage(
+            imageBitmapData,
+            imgDimensions.width,
+            imgDimensions.height,
+            activeOpts,
+            activeMime,
+            activeScale,
+            shouldRemoveWm,
+            mode === 'aitag_shield',
+            imageFile.size
+          );
+
+        // Second safety gate in Mode 1: verify pixels actually changed before unlocking Download!
+        if (mode === 'image' && !verification.verifiedRemoved) {
+          URL.revokeObjectURL(url);
+          setCleanImageOutput((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return null;
+          });
+          setShowImgBoxSelector(true);
+          setImgRemovalGateMsg(
+            'No watermark pixels were changed in the scanned area. Drag a box directly over the visible watermark below and click Remove Watermark Now.'
+          );
+          return;
+        }
+
         inspectFileAiSignatures(blob)
           .then((rep) => setCleanAiReport(rep))
           .catch(() => setCleanAiReport(null));
@@ -795,6 +922,7 @@ export default function App() {
             : 'klearpix_hd';
         const cleanName = sanitizeFileName(imageFile.name, suffix, ext);
         const sizeKb = (blob.size / 1024).toFixed(1);
+        setShowImgBoxSelector(false);
         setCleanImageOutput((prev) => {
           if (prev?.url) URL.revokeObjectURL(prev.url);
           return {
@@ -804,6 +932,7 @@ export default function App() {
             formatLabel: ext.toUpperCase(),
             outWidth,
             outHeight,
+            verification,
           };
         });
       } finally {
@@ -816,6 +945,7 @@ export default function App() {
       imageFile,
       imgDimensions,
       imgTuner,
+      imgCustomRegion,
       imgDetectedMatch.found,
       autoRemoveWatermarkInShield,
       exportMime,
@@ -837,12 +967,13 @@ export default function App() {
         exportMime,
         exportScale,
         mode === 'aitag_shield'
-          ? autoRemoveWatermarkInShield && imgDetectedMatch.found
-          : true
+          ? autoRemoveWatermarkInShield && (imgDetectedMatch.found || Boolean(imgCustomRegion))
+          : true,
+        imgCustomRegion
       );
     }, 100);
     return () => clearTimeout(timer);
-  }, [imgTuner, exportMime, exportScale, mode, autoRemoveWatermarkInShield]);
+  }, [imgTuner, imgCustomRegion, exportMime, exportScale, mode, autoRemoveWatermarkInShield]);
 
   // IDEA #2: Run Bulk Photo Watermark Removal
   const runBulkWatermarkRemoval = async () => {
@@ -967,6 +1098,7 @@ export default function App() {
   ) => {
     if (!vidEngine || !videoFile) return;
     setErrorMessage('');
+    setVidRemovalGateMsg('');
     setIsVideoProcessing(true);
     setVidProgress({
       progress: 0.03,
@@ -975,7 +1107,7 @@ export default function App() {
           ? 'Scrubbing C2PA, MP4 uuid atoms & SynthID metadata (100% Original Quality & MB)...'
           : pipelineMode === 'enhance'
           ? 'Initializing GPU 4K/Reels Enhancer...'
-          : 'Removing corner watermark (Preserving 100% Original Quality & File Size)...',
+          : 'Analyzing video frames for exact watermark lock (Exact Native Quality)...',
     });
 
     const activePreset: VideoEnhancePreset =
@@ -984,10 +1116,6 @@ export default function App() {
     const activeUpscale: VideoUpscaleTarget =
       pipelineMode === 'enhance' ? upscaleTarget : 'native';
 
-    // CRITICAL SAFETY RULE for Mode 5 (No-AI-Tag Shield):
-    // When autoRemoveWatermarkInShield is ON, run the 8-frame WebCodecs temporal pre-scan with
-    // skipIfNotDetected: true so real Gemini/Veo stars or Flow AI badges are cleanly removed,
-    // while clean videos without any corner watermark stay 100% untouched!
     const shouldRemoveWm =
       pipelineMode === 'enhance'
         ? alsoRemoveWatermarkInEnhancer
@@ -998,12 +1126,14 @@ export default function App() {
     try {
       const res = await vidEngine.process(videoFile, {
         ...vidTuner,
+        customRegion: vidCustomRegion || undefined,
         removeWatermarkEnabled: shouldRemoveWm,
-        preDetectedMatch: vidDetectedMatch,
+        preDetectedMatch: vidDetectedMatch || Boolean(vidCustomRegion),
         skipIfNotDetected: pipelineMode === 'aitag_shield',
+        strictRequireWatermark: pipelineMode === 'watermark',
         enhancePreset: activePreset,
         upscaleTarget: activeUpscale,
-        aiTagStealthShield: true,
+        aiTagStealthShield: pipelineMode === 'aitag_shield',
         onProgress: (info) =>
           setVidProgress({
             progress: info.progress,
@@ -1012,6 +1142,22 @@ export default function App() {
               'Removing corner watermark · Exact native resolution & lossless-grade quality...',
           }),
       });
+
+      // STRICT DOWNLOAD GATE FOR MODE 3 (Video Watermark Remover):
+      if (!res.blob || (pipelineMode === 'watermark' && !res.detectionConfirmed)) {
+        setCleanVideoOutput((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return null;
+        });
+        if (vidSampleFrameUrl) {
+          setShowVidBoxSelector(true);
+        }
+        setVidRemovalGateMsg(
+          'Auto-scan could not lock the watermark across video frames. Drag a box directly over the watermark on the video frame below (Star or Logo/Text Patch) and click Remove again — exact 1080p export will erase that exact area across every frame.'
+        );
+        return;
+      }
+
       inspectFileAiSignatures(res.blob)
         .then((rep) => setCleanAiReport(rep))
         .catch(() => setCleanAiReport(null));
@@ -1023,6 +1169,7 @@ export default function App() {
           : 'klearpix_hd';
       const cleanName = sanitizeFileName(videoFile.name, suffix, res.ext);
       const sizeMb = (res.blob.size / (1024 * 1024)).toFixed(2);
+      setShowVidBoxSelector(false);
       setCleanVideoOutput((prev) => {
         if (prev?.url) URL.revokeObjectURL(prev.url);
         return {
@@ -1032,6 +1179,9 @@ export default function App() {
           outWidth: res.width,
           outHeight: res.height,
           bitrateMbps: res.bitrateMbps,
+          detectedName: res.detectedName,
+          residualReductionPct: res.residualReductionPct,
+          watermarkRemoved: res.watermarkRemoved,
         };
       });
     } catch (err) {
@@ -1649,53 +1799,113 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Clean Image Display */}
-                <div className="relative rounded-2xl bg-slate-950/5 border border-slate-200/80 p-3 flex items-center justify-center min-h-[280px] max-h-[500px] overflow-hidden">
-                  <img
-                    src={
-                      cleanImageOutput && !showImageCompare
-                        ? cleanImageOutput.url
-                        : sourcePreviewUrl
-                    }
-                    alt="Preview"
-                    className="max-w-full max-h-[460px] w-auto h-auto object-contain rounded-xl shadow-xs"
-                  />
+                {/* Live Detection Status Bar + Manual Box Selector Toggle */}
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border text-xs ${
+                    imgCustomRegion
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : imgDetectedMatch.found
+                      ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                      : 'bg-amber-50/80 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-semibold">
+                    <Sparkles className="w-4 h-4 shrink-0" />
+                    <span>
+                      {imgCustomRegion
+                        ? `Manual Box Locked: ${imgCustomRegion.width}×${imgCustomRegion.height}px (${imgCustomRegion.kind === 'star' ? 'Gemini Star' : 'Logo / Text Patch'})`
+                        : imgDetectedMatch.found
+                        ? `Auto-Locked: ${imgDetectedMatch.name}`
+                        : 'Auto-Scan Found No High-Confidence Match — Mark Box Manually'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowImgBoxSelector((v) => !v);
+                      if (cleanImageOutput) {
+                        setCleanImageOutput((prev) => {
+                          if (prev?.url) URL.revokeObjectURL(prev.url);
+                          return null;
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3.5 h-3.5 text-amber-600" />
+                    <span>
+                      {showImgBoxSelector ? 'Hide Box Tool' : imgCustomRegion ? 'Adjust Box' : 'Mark Watermark Box'}
+                    </span>
+                  </button>
+                </div>
 
-                  {/* Status Badge */}
-                  <div className="absolute top-5 left-5 flex flex-wrap gap-2">
-                    {cleanImageOutput ? (
-                      <>
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-sm">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          {showImageCompare
-                            ? 'Original (With Watermark)'
-                            : 'Watermark Removed (HD)'}
-                        </span>
-                        {stripAiMetadata && !showImageCompare && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900/85 text-emerald-300 text-[11px] font-semibold backdrop-blur-xs">
-                            <ShieldCheck className="w-3 h-3" />
-                            AI EXIF/C2PA Stripped
+                {imgRemovalGateMsg && (
+                  <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-medium">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>{imgRemovalGateMsg}</span>
+                  </div>
+                )}
+
+                {/* Clean Image Display OR Interactive Box Selector */}
+                {showImgBoxSelector && !cleanImageOutput ? (
+                  <WatermarkBoxSelector
+                    imageSrc={sourcePreviewUrl}
+                    naturalWidth={imgDimensions.width}
+                    naturalHeight={imgDimensions.height}
+                    region={imgCustomRegion}
+                    onChange={(r) => {
+                      setImgCustomRegion(r);
+                      if (r) setImgRemovalGateMsg('');
+                    }}
+                  />
+                ) : (
+                  <div className="relative rounded-2xl bg-slate-950/5 border border-slate-200/80 p-3 flex items-center justify-center min-h-[280px] max-h-[500px] overflow-hidden">
+                    <img
+                      src={
+                        cleanImageOutput && !showImageCompare
+                          ? cleanImageOutput.url
+                          : sourcePreviewUrl
+                      }
+                      alt="Preview"
+                      className="max-w-full max-h-[460px] w-auto h-auto object-contain rounded-xl shadow-xs"
+                    />
+
+                    {/* Status Badge */}
+                    <div className="absolute top-5 left-5 flex flex-wrap gap-2">
+                      {cleanImageOutput ? (
+                        <>
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-sm">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {showImageCompare
+                              ? 'Original (With Watermark)'
+                              : 'Verified Watermark Removed (HD)'}
                           </span>
-                        )}
-                      </>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/80 backdrop-blur-xs text-white text-xs font-semibold">
-                        Original Uploaded Photo
-                      </span>
+                          {stripAiMetadata && !showImageCompare && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900/85 text-emerald-300 text-[11px] font-semibold backdrop-blur-xs">
+                              <ShieldCheck className="w-3 h-3" />
+                              AI EXIF/C2PA Stripped
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/80 backdrop-blur-xs text-white text-xs font-semibold">
+                          Original Uploaded Photo
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Simple Compare Original Toggle */}
+                    {cleanImageOutput && (
+                      <button
+                        type="button"
+                        onClick={() => setShowImageCompare(!showImageCompare)}
+                        className="absolute bottom-5 right-5 px-3 py-1.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 text-white text-xs font-semibold backdrop-blur-xs transition-colors cursor-pointer"
+                      >
+                        {showImageCompare ? 'Show Clean Result' : 'Compare Original'}
+                      </button>
                     )}
                   </div>
-
-                  {/* Simple Compare Original Toggle */}
-                  {cleanImageOutput && (
-                    <button
-                      type="button"
-                      onClick={() => setShowImageCompare(!showImageCompare)}
-                      className="absolute bottom-5 right-5 px-3 py-1.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 text-white text-xs font-semibold backdrop-blur-xs transition-colors cursor-pointer"
-                    >
-                      {showImageCompare ? 'Show Clean Result' : 'Compare Original'}
-                    </button>
-                  )}
-                </div>
+                )}
 
                 {/* IDEA #4 & #6: Options Strip */}
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs">
@@ -1796,12 +2006,15 @@ export default function App() {
                         </div>
                         <div>
                           <h3 className="font-display font-bold text-base text-slate-900">
-                            Watermark Removed Successfully!
+                            Watermark Verified Removed!
                           </h3>
                           <p className="text-xs text-slate-600">
                             {cleanImageOutput.formatLabel} ({cleanImageOutput.sizeKb}{' '}
                             KB) · {cleanImageOutput.outWidth}×
                             {cleanImageOutput.outHeight}px
+                            {cleanImageOutput.verification
+                              ? ` · ${cleanImageOutput.verification.pixelChangedCount.toLocaleString()} px cleaned (${cleanImageOutput.verification.reductionPct}% contrast drop)`
+                              : ''}
                             {stripAiMetadata ? ' · AI Metadata Cleaned' : ''}
                           </p>
                         </div>
@@ -2271,52 +2484,97 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Video Player (Zero filters — 100% pure native playback) */}
-                <div className="relative rounded-2xl bg-slate-950 overflow-hidden">
-                  <video
-                    key={cleanVideoOutput ? cleanVideoOutput.url : videoPreviewUrl}
-                    src={cleanVideoOutput ? cleanVideoOutput.url : videoPreviewUrl}
-                    controls
-                    className="w-full max-h-[420px] mx-auto block"
+                {/* Video Player OR Interactive Frame Box Selector */}
+                {showVidBoxSelector && vidSampleFrameUrl && !cleanVideoOutput ? (
+                  <WatermarkBoxSelector
+                    imageSrc={vidSampleFrameUrl}
+                    naturalWidth={vidDimensions.width}
+                    naturalHeight={vidDimensions.height}
+                    region={vidCustomRegion}
+                    onChange={(r) => {
+                      setVidCustomRegion(r);
+                      if (r) setVidRemovalGateMsg('');
+                    }}
+                    maxHeightClass="max-h-[420px]"
                   />
-                  <div className="absolute top-4 left-4 pointer-events-none flex flex-wrap gap-2">
-                    {cleanVideoOutput ? (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-sm">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Watermark Removed ({cleanVideoOutput.outWidth || vidDimensions.width}×{cleanVideoOutput.outHeight || vidDimensions.height}p · {cleanVideoOutput.sizeMb} MB Original Quality)
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/80 text-white text-xs font-semibold">
-                        Original Uploaded Video ({(videoFile.size / (1024 * 1024)).toFixed(2)} MB)
-                      </span>
-                    )}
+                ) : (
+                  <div className="relative rounded-2xl bg-slate-950 overflow-hidden">
+                    <video
+                      key={cleanVideoOutput ? cleanVideoOutput.url : videoPreviewUrl}
+                      src={cleanVideoOutput ? cleanVideoOutput.url : videoPreviewUrl}
+                      controls
+                      className="w-full max-h-[420px] mx-auto block"
+                    />
+                    <div className="absolute top-4 left-4 pointer-events-none flex flex-wrap gap-2">
+                      {cleanVideoOutput ? (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-sm">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Verified Removed ({cleanVideoOutput.outWidth || vidDimensions.width}×{cleanVideoOutput.outHeight || vidDimensions.height}p · {cleanVideoOutput.sizeMb} MB Original Quality)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/80 text-white text-xs font-semibold">
+                          Original Uploaded Video ({(videoFile.size / (1024 * 1024)).toFixed(2)} MB)
+                        </span>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
+
+                {vidRemovalGateMsg && (
+                  <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-medium">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>{vidRemovalGateMsg}</span>
+                  </div>
+                )}
 
                 {/* Video Action Area */}
                 {!cleanVideoOutput ? (
                   <div className="space-y-4">
-                    {/* Auto-Detected Watermark Status Bar + Fine-Tune Toggle */}
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 text-xs">
-                      <div className="flex items-center gap-2 text-emerald-950 font-semibold">
-                        <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
+                    {/* Auto-Detected Watermark Status Bar + Manual Box & Fine-Tune Toggles */}
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs ${
+                        vidCustomRegion
+                          ? 'bg-amber-50 border-amber-200'
+                          : vidDetectedMatch
+                          ? 'bg-emerald-50/70 border-emerald-200/80'
+                          : 'bg-amber-50/80 border-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-slate-900 font-semibold">
+                        <Sparkles className={`w-4 h-4 shrink-0 ${vidDetectedMatch || vidCustomRegion ? 'text-emerald-600' : 'text-amber-600'}`} />
                         <span>
                           Target Watermark:{' '}
-                          <strong className="font-bold text-emerald-800">
-                            {vidDetectedLabel}
+                          <strong className={`font-bold ${vidDetectedMatch || vidCustomRegion ? 'text-emerald-800' : 'text-amber-800'}`}>
+                            {vidCustomRegion
+                              ? `Manual Box (${vidCustomRegion.width}×${vidCustomRegion.height}px · ${vidCustomRegion.kind === 'star' ? 'Star' : 'Patch'})`
+                              : vidDetectedLabel}
                           </strong>
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowFineTune((v) => !v)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-50 text-emerald-800 font-semibold transition-colors cursor-pointer"
-                      >
-                        <Sliders className="w-3.5 h-3.5" />
-                        <span>
-                          {showFineTune ? 'Hide Fine-Tune' : 'Fine-Tune Position'}
-                        </span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {vidSampleFrameUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setShowVidBoxSelector((v) => !v)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold transition-colors cursor-pointer"
+                          >
+                            <Crosshair className="w-3.5 h-3.5 text-amber-600" />
+                            <span>
+                              {showVidBoxSelector ? 'Back to Video' : vidCustomRegion ? 'Adjust Box' : 'Mark Box on Frame'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowFineTune((v) => !v)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-50 text-emerald-800 font-semibold transition-colors cursor-pointer"
+                        >
+                          <Sliders className="w-3.5 h-3.5" />
+                          <span>
+                            {showFineTune ? 'Hide Fine-Tune' : 'Fine-Tune'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
 
                     {showFineTune && (
@@ -2511,6 +2769,9 @@ export default function App() {
                           MP4 ({cleanVideoOutput.sizeMb} MB · {cleanVideoOutput.bitrateMbps} Mbps) · Exact{' '}
                           {cleanVideoOutput.outWidth || vidDimensions.width}×
                           {cleanVideoOutput.outHeight || vidDimensions.height}px · Lossless Audio Intact
+                          {cleanVideoOutput.detectedName
+                            ? ` · ${cleanVideoOutput.detectedName}`
+                            : ''}
                         </p>
                       </div>
                     </div>
@@ -3088,21 +3349,29 @@ export default function App() {
                       Forensic Binary AI Tag Audit
                     </span>
                     {cleanImageOutput && cleanAiReport ? (
-                      <span className="px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-bold">
-                        Verified Clean · 0 AI Tags · {cleanAiReport.cameraModel || 'Apple iPhone 16 Pro EXIF'}
+                      <span
+                        className={`px-2.5 py-0.5 rounded-md font-bold ${
+                          cleanAiReport.hasAiMetadata
+                            ? 'bg-amber-100 text-amber-900'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}
+                      >
+                        {cleanAiReport.hasAiMetadata
+                          ? `Remaining Flags: ${cleanAiReport.aiGeneratorStrings.join(', ') || 'Metadata Detected'}`
+                          : `Verified Clean · 0 AI Tags · ${cleanAiReport.cameraModel || (cleanAiReport.cameraExifPresent ? 'Camera EXIF Verified' : 'No Camera EXIF')}`}
                       </span>
                     ) : sourceAiReport?.hasAiMetadata ? (
                       <span className="px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
-                        AI Metadata Detected in File ({[
+                        AI Metadata Detected ({[
                           ...sourceAiReport.aiGeneratorStrings,
                           ...sourceAiReport.containerAtoms,
                         ]
-                          .slice(0, 2)
+                          .slice(0, 3)
                           .join(', ')})
                       </span>
                     ) : (
                       <span className="px-2.5 py-0.5 rounded-md bg-slate-200 text-slate-700 font-semibold">
-                        Ready for Deep C2PA/SynthID Scrub + Camera EXIF Injection
+                        Ready for Deep C2PA/SynthID Scrub + Micro-Phase Shift + EXIF
                       </span>
                     )}
                   </div>
@@ -3110,18 +3379,20 @@ export default function App() {
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
                       <div className="text-[11px] text-slate-500">C2PA / XMP / IPTC Tags</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        {cleanImageOutput
-                          ? '0 Found (100% Wiped)'
-                          : sourceAiReport?.c2paFound || sourceAiReport?.iptcXmpFound
+                        {cleanImageOutput && cleanAiReport
+                          ? cleanAiReport.c2paFound || cleanAiReport.iptcXmpFound || cleanAiReport.aiGeneratorStrings.length > 0
+                            ? `${cleanAiReport.aiGeneratorStrings.length + (cleanAiReport.c2paFound ? 1 : 0)} Remaining`
+                            : '0 Found (Verified Clean)'
+                          : sourceAiReport?.c2paFound || sourceAiReport?.iptcXmpFound || (sourceAiReport?.aiGeneratorStrings.length ?? 0) > 0
                           ? 'Present (Will Be Wiped)'
-                          : 'Will Strip All Chunks'}
+                          : 'No Header Tags Found'}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
                       <div className="text-[11px] text-slate-500">Camera EXIF Header</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        {cleanImageOutput
-                          ? 'Apple iPhone 16 Pro (iOS 18.2)'
+                        {cleanImageOutput && cleanAiReport
+                          ? cleanAiReport.cameraModel || (cleanAiReport.cameraExifPresent ? 'Verified Camera EXIF' : 'Not Injected (Format Limit)')
                           : 'Will Inject iPhone 16 Pro EXIF'}
                       </div>
                     </div>
@@ -3130,7 +3401,9 @@ export default function App() {
                       <div className="font-bold text-emerald-700 mt-0.5">
                         {cleanImageOutput
                           ? autoRemoveWatermarkInShield && imgDetectedMatch.found
-                            ? 'Cleanly Erased · Original Quality'
+                            ? cleanImageOutput.verification
+                              ? `Erased (${cleanImageOutput.verification.reductionPct}% drop)`
+                              : 'Cleanly Erased'
                             : '100% Untouched Corners'
                           : imgDetectedMatch.found
                           ? autoRemoveWatermarkInShield
@@ -3336,9 +3609,17 @@ export default function App() {
                     <span className="font-mono font-bold uppercase tracking-wider text-slate-700">
                       MP4 Container & C2PA Atom Audit
                     </span>
-                    {cleanVideoOutput ? (
-                      <span className="px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-bold">
-                        Verified Clean MP4 · 0 C2PA / 0 Lavf / 0 uuid Atoms
+                    {cleanVideoOutput && cleanAiReport ? (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-md font-bold ${
+                          cleanAiReport.hasAiMetadata
+                            ? 'bg-amber-100 text-amber-900'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}
+                      >
+                        {cleanAiReport.hasAiMetadata
+                          ? `Remaining: ${cleanAiReport.aiGeneratorStrings.join(', ') || 'Metadata Atom'}`
+                          : 'Verified Clean MP4 · 0 AI / C2PA / Lavf Signatures'}
                       </span>
                     ) : (
                       <span className="px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
@@ -3347,7 +3628,7 @@ export default function App() {
                               ...sourceAiReport.aiGeneratorStrings,
                               ...sourceAiReport.containerAtoms,
                             ]
-                              .slice(0, 2)
+                              .slice(0, 3)
                               .join(', ')}`
                           : 'MP4 uuid / udta / SEI Provenance Scrub Ready'}
                       </span>
@@ -3357,20 +3638,30 @@ export default function App() {
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
                       <div className="text-[11px] text-slate-500">MP4 C2PA uuid & udta</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        {cleanVideoOutput ? '0 Atoms (100% Purged)' : 'Will Strip on Re-Mux'}
+                        {cleanVideoOutput && cleanAiReport
+                          ? cleanAiReport.c2paFound || cleanAiReport.iptcXmpFound
+                            ? 'Signature Still Present'
+                            : '0 Found (Verified Clean)'
+                          : sourceAiReport?.c2paFound || sourceAiReport?.iptcXmpFound
+                          ? 'Present (Will Purge)'
+                          : 'Will Strip on Re-Mux'}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
                       <div className="text-[11px] text-slate-500">H.264 SEI & Encoder Tag</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        {cleanVideoOutput ? 'Sanitized Clean Stream' : 'Will Strip Lavf/AI Tags'}
+                        {cleanVideoOutput && cleanAiReport
+                          ? cleanAiReport.aiGeneratorStrings.length > 0
+                            ? cleanAiReport.aiGeneratorStrings.join(', ')
+                            : 'Re-Encoded Clean Stream'
+                          : 'Will Strip Lavf/AI + Temporal Noise'}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
                       <div className="text-[11px] text-slate-500">Corner Watermark & MB</div>
                       <div className="font-bold text-emerald-700 mt-0.5">
                         {cleanVideoOutput
-                          ? autoRemoveWatermarkInShield && vidDetectedMatch
+                          ? cleanVideoOutput.watermarkRemoved
                             ? 'Erased (Original Quality & MB)'
                             : '100% Untouched (Original MB)'
                           : vidDetectedMatch && autoRemoveWatermarkInShield
