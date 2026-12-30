@@ -74,7 +74,7 @@ export function removeWatermark(
   imageData: ImageData,
   alphaMap: Float32Array,
   position: { x: number; y: number; width: number; height: number },
-  options: { alphaGain?: number; logoValue?: number } = {}
+  options: { alphaGain?: number; logoValue?: number; videoMode?: boolean } = {}
 ): void {
   const { x, y, width: rw, height: rh } = position;
   const userGain =
@@ -82,24 +82,36 @@ export function removeWatermark(
       ? options.alphaGain!
       : 1;
   const logoValue = options.logoValue ?? 255;
+  const videoMode = Boolean(options.videoMode);
   const imgW = imageData.width;
+  const imgH = imageData.height;
   const data = imageData.data;
 
-  // 0. Build a 2-pixel dilated effective mask (effMask) around alphaMap so H.264 8x8 DCT
-  // macroblock ringing and 4:2:0 chroma subsampling bleed right outside the star edges
-  // are never skipped and never contaminate the clean background estimator.
+  // 0. Build a halo-safe dilated effective mask (4px for video H.264 blur/ringing, 3px for photo)
+  // so boundary background estimators NEVER sample inside the watermark's soft outer glow.
+  const dilateR = videoMode ? 4 : 3;
   const effMask = new Float32Array(rw * rh);
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
       let maxA = alphaMap[r * rw + c];
-      for (let dr = -2; dr <= 2; dr++) {
+      for (let dr = -dilateR; dr <= dilateR; dr++) {
         const nr = r + dr;
         if (nr < 0 || nr >= rh) continue;
-        for (let dc = -2; dc <= 2; dc++) {
+        for (let dc = -dilateR; dc <= dilateR; dc++) {
           const nc = c + dc;
           if (nc < 0 || nc >= rw) continue;
           const dist = Math.abs(dr) + Math.abs(dc);
-          const decay = dist === 0 ? 1.0 : dist === 1 ? 0.55 : dist === 2 ? 0.30 : 0.15;
+          if (dist > dilateR + 2) continue;
+          const decay =
+            dist === 0
+              ? 1.0
+              : dist === 1
+              ? 0.72
+              : dist === 2
+              ? 0.45
+              : dist === 3
+              ? 0.25
+              : 0.12;
           const v = alphaMap[nr * rw + nc] * decay;
           if (v > maxA) maxA = v;
         }
@@ -108,29 +120,92 @@ export function removeWatermark(
     }
   }
 
-  // 1. Bilateral Edge-Preserving Clean-Boundary Background Estimator (bgEst):
-  // For every pixel (r, c) in the ROI, collect the 4 directional clean boundary samples
-  // (Left, Right, Top, Bottom at effMask < 0.006, stepping 2-3px further out into clean background)
-  // and weight them bilaterally so a star straddling a sharp two-tone edge (e.g. gray wall vs white floor)
-  // never bleeds the brighter surface onto the darker surface or vice versa.
-  const bgEst = new Float32Array(rw * rh * 3);
+  // Snapshot original ROI pixels so rays and residual checks never read mutated values
+  const orig = new Float32Array(rw * rh * 3);
+  let ringSumR = 0;
+  let ringSumG = 0;
+  let ringSumB = 0;
+  let ringCnt = 0;
+  const ringLums: number[] = [];
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
-      const curIdx = ((y + r) * imgW + (x + c)) * 4;
-      const lumW =
-        0.299 * data[curIdx] +
-        0.587 * data[curIdx + 1] +
-        0.114 * data[curIdx + 2];
-      const aCur = Math.min(0.85, alphaMap[r * rw + c] * userGain);
-      const aPrelim = Math.min(0.75, aCur * 0.62);
-      const estBgLum =
-        logoValue >= 128
-          ? aPrelim > 0.01
-            ? Math.max(0, (lumW - aPrelim * 255.0) / (1.0 - aPrelim))
-            : lumW
-          : aPrelim > 0.01
-            ? Math.min(255, lumW / (1.0 - aPrelim))
-            : lumW;
+      const idx = ((y + r) * imgW + (x + c)) * 4;
+      const oi = (r * rw + c) * 3;
+      const rr = data[idx];
+      const gg = data[idx + 1];
+      const bb = data[idx + 2];
+      orig[oi] = rr;
+      orig[oi + 1] = gg;
+      orig[oi + 2] = bb;
+
+      if (effMask[r * rw + c] < 0.004) {
+        ringSumR += rr;
+        ringSumG += gg;
+        ringSumB += bb;
+        ringCnt++;
+        if ((r + c) % 2 === 0) {
+          ringLums.push(0.299 * rr + 0.587 * gg + 0.114 * bb);
+        }
+      }
+    }
+  }
+
+  // Robust outer-ring median luminance & mean color (used as clean fallback — NEVER falls back to watermark pixel!)
+  ringLums.sort((a, b) => a - b);
+  const outerMedianLum =
+    ringLums.length > 0 ? ringLums[ringLums.length >> 1] : 128;
+  const outerMeanR = ringCnt > 0 ? ringSumR / ringCnt : 128;
+  const outerMeanG = ringCnt > 0 ? ringSumG / ringCnt : 128;
+  const outerMeanB = ringCnt > 0 ? ringSumB / ringCnt : 128;
+
+  // Estimate natural local sensor noise std from clean outer ring (clamped 0.3..1.4)
+  let ringVarSum = 0;
+  let ringVarCnt = 0;
+  for (let r = 1; r < rh - 1; r += 2) {
+    for (let c = 1; c < rw - 1; c += 2) {
+      if (effMask[r * rw + c] >= 0.004 || effMask[r * rw + (c + 1)] >= 0.004) continue;
+      const oi0 = (r * rw + c) * 3;
+      const oi1 = (r * rw + (c + 1)) * 3;
+      const dl =
+        0.299 * (orig[oi0] - orig[oi1]) +
+        0.587 * (orig[oi0 + 1] - orig[oi1 + 1]) +
+        0.114 * (orig[oi0 + 2] - orig[oi1 + 2]);
+      if (Math.abs(dl) < 10) {
+        ringVarSum += dl * dl;
+        ringVarCnt++;
+      }
+    }
+  }
+  const grainAmp =
+    ringVarCnt > 8
+      ? Math.max(0.35, Math.min(1.6, Math.sqrt(ringVarSum / ringVarCnt) * 0.7))
+      : 0.55;
+
+  // 1. 8-Directional Bilateral Clean-Boundary Background Estimator (bgEst):
+  // Steps 2-5px BEYOND the halo-safe dilated mask (effMask < 0.004) so blurred white
+  // watermark glows can NEVER leak into bgEst and make the watermark look dimmed instead of erased.
+  const dirs: ReadonlyArray<readonly [number, number, number]> = [
+    [-1, 0, 3.2], // Left
+    [1, 0, 3.2],  // Right
+    [0, -1, 1.8], // Top
+    [0, 1, 1.8],  // Bottom
+    [-1, -1, 1.0],
+    [1, -1, 1.0],
+    [-1, 1, 1.0],
+    [1, 1, 1.0],
+  ];
+  const samplePad = videoMode ? 3 : 2;
+  const bgEst = new Float32Array(rw * rh * 3);
+
+  for (let r = 0; r < rh; r++) {
+    for (let c = 0; c < rw; c++) {
+      const oi = (r * rw + c) * 3;
+      if (effMask[r * rw + c] < ALPHA_THRESHOLD) {
+        bgEst[oi] = orig[oi];
+        bgEst[oi + 1] = orig[oi + 1];
+        bgEst[oi + 2] = orig[oi + 2];
+        continue;
+      }
 
       const samples: Array<{
         r: number;
@@ -140,108 +215,109 @@ export function removeWatermark(
         baseW: number;
       }> = [];
 
-      // Left boundary (4x horizontal priority)
-      for (let cl = c - 1; cl >= 0; cl--) {
-        if (effMask[r * rw + cl] < 0.006) {
-          const c1 = Math.max(0, cl - 2);
-          const c2 = Math.max(0, cl - 3);
-          const d = c - c1;
-          const idx1 = ((y + r) * imgW + (x + c1)) * 4;
-          const idx2 = ((y + r) * imgW + (x + c2)) * 4;
-          const sr = 0.5 * (data[idx1] + data[idx2]);
-          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
-          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
-          samples.push({
-            r: sr,
-            g: sg,
-            b: sb,
-            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
-            baseW: 4.0 / (d * d),
-          });
-          break;
-        }
-      }
-      // Right boundary (4x horizontal priority)
-      for (let cr = c + 1; cr < rw; cr++) {
-        if (effMask[r * rw + cr] < 0.006) {
-          const c1 = Math.min(rw - 1, cr + 2);
-          const c2 = Math.min(rw - 1, cr + 3);
-          const d = c1 - c;
-          const idx1 = ((y + r) * imgW + (x + c1)) * 4;
-          const idx2 = ((y + r) * imgW + (x + c2)) * 4;
-          const sr = 0.5 * (data[idx1] + data[idx2]);
-          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
-          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
-          samples.push({
-            r: sr,
-            g: sg,
-            b: sb,
-            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
-            baseW: 4.0 / (d * d),
-          });
-          break;
-        }
-      }
-      // Top boundary
-      for (let ru = r - 1; ru >= 0; ru--) {
-        if (effMask[ru * rw + c] < 0.006) {
-          const r1 = Math.max(0, ru - 2);
-          const r2 = Math.max(0, ru - 3);
-          const d = r - r1;
-          const idx1 = ((y + r1) * imgW + (x + c)) * 4;
-          const idx2 = ((y + r2) * imgW + (x + c)) * 4;
-          const sr = 0.5 * (data[idx1] + data[idx2]);
-          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
-          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
-          samples.push({
-            r: sr,
-            g: sg,
-            b: sb,
-            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
-            baseW: 1.5 / (d * d),
-          });
-          break;
-        }
-      }
-      // Bottom boundary
-      for (let rd = r + 1; rd < rh; rd++) {
-        if (effMask[rd * rw + c] < 0.006) {
-          const r1 = Math.min(rh - 1, rd + 2);
-          const r2 = Math.min(rh - 1, rd + 3);
-          const d = r1 - r;
-          const idx1 = ((y + r1) * imgW + (x + c)) * 4;
-          const idx2 = ((y + r2) * imgW + (x + c)) * 4;
-          const sr = 0.5 * (data[idx1] + data[idx2]);
-          const sg = 0.5 * (data[idx1 + 1] + data[idx2 + 1]);
-          const sb = 0.5 * (data[idx1 + 2] + data[idx2 + 2]);
-          samples.push({
-            r: sr,
-            g: sg,
-            b: sb,
-            lum: 0.299 * sr + 0.587 * sg + 0.114 * sb,
-            baseW: 1.5 / (d * d),
-          });
-          break;
+      const maxRay = Math.max(rw, rh) + 8;
+      for (let d = 0; d < dirs.length; d++) {
+        const dc = dirs[d][0];
+        const dr = dirs[d][1];
+        const pri = dirs[d][2];
+        const isDiag = dc !== 0 && dr !== 0;
+
+        for (let step = 1; step < maxRay; step++) {
+          const nc = c + dc * step;
+          const nr = r + dr * step;
+          if (nc < 0 || nc >= rw || nr < 0 || nr >= rh) break;
+          if (effMask[nr * rw + nc] < 0.004) {
+            // Step further out into completely clean background (past DCT ringing)
+            const c1 = Math.max(0, Math.min(rw - 1, nc + dc * samplePad));
+            const r1 = Math.max(0, Math.min(rh - 1, nr + dr * samplePad));
+            const c2 = Math.max(0, Math.min(rw - 1, nc + dc * (samplePad + 2)));
+            const r2 = Math.max(0, Math.min(rh - 1, nr + dr * (samplePad + 2)));
+            const c3 = Math.max(0, Math.min(rw - 1, nc + dc * (samplePad + 4)));
+            const r3 = Math.max(0, Math.min(rh - 1, nr + dr * (samplePad + 4)));
+            const i1 = (r1 * rw + c1) * 3;
+            const i2 = (r2 * rw + c2) * 3;
+            const i3 = (r3 * rw + c3) * 3;
+            const sr = (orig[i1] + orig[i2] + orig[i3]) / 3;
+            const sg = (orig[i1 + 1] + orig[i2 + 1] + orig[i3 + 1]) / 3;
+            const sb = (orig[i1 + 2] + orig[i2 + 2] + orig[i3 + 2]) / 3;
+            const lum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+            const dist = step * (isDiag ? 1.414 : 1.0);
+            samples.push({ r: sr, g: sg, b: sb, lum, baseW: pri / (dist * dist) });
+            break;
+          }
         }
       }
 
+      if (samples.length === 0) {
+        bgEst[oi] = outerMeanR;
+        bgEst[oi + 1] = outerMeanG;
+        bgEst[oi + 2] = outerMeanB;
+        continue;
+      }
+
+      // Compute clean reference luminance from the outer samples:
+      // - On uniform/textured backgrounds (spread <= 28 LSB), use lower-median (40th pct for white stars)
+      //   so a residual halo ray can NEVER pull bgEst upward into a dimmed ghost.
+      // - On a REAL sharp two-tone edge (spread > 28 LSB, e.g. dark wall 48 | bright floor 188),
+      //   estimate the pixel's true side from its own unblended luminance (using calibrated preliminary alpha)
+      //   so dark pixels stay dark and bright pixels stay bright with zero bleeding!
+      const sortedLums = samples.map((s) => s.lum).sort((a, b) => a - b);
+      const minLum = sortedLums[0];
+      const maxLum = sortedLums[sortedLums.length - 1];
+      const lumSpread = maxLum - minLum;
+      const curLum = 0.299 * orig[oi] + 0.587 * orig[oi + 1] + 0.114 * orig[oi + 2];
+
+      let refLum: number;
+      if (lumSpread > 28) {
+        const aEst = Math.min(0.88, Math.max(0.0, alphaMap[r * rw + c] * userGain * 1.15));
+        const estBgLum =
+          logoValue >= 128
+            ? aEst > 0.02
+              ? Math.max(0, (curLum - aEst * 255.0) / (1.0 - aEst))
+              : curLum
+            : aEst > 0.02
+            ? Math.min(255, curLum / (1.0 - aEst))
+            : curLum;
+        // Snap to whichever cluster (sample) matches the pixel's side of the edge
+        let bestMatch = sortedLums[0];
+        let bestDist = Math.abs(sortedLums[0] - estBgLum);
+        for (let i = 1; i < sortedLums.length; i++) {
+          const dd = Math.abs(sortedLums[i] - estBgLum);
+          if (dd < bestDist) {
+            bestDist = dd;
+            bestMatch = sortedLums[i];
+          }
+        }
+        refLum = bestMatch;
+      } else {
+        const refIdx =
+          logoValue >= 128
+            ? Math.max(0, Math.floor((sortedLums.length - 1) * 0.4))
+            : Math.min(sortedLums.length - 1, Math.ceil((sortedLums.length - 1) * 0.6));
+        refLum = sortedLums[refIdx];
+      }
+
+      const affDenom = lumSpread > 28 ? 180.0 : 400.0;
       let wSum = 0;
       let rSum = 0;
       let gSum = 0;
       let bSum = 0;
-
       for (let i = 0; i < samples.length; i++) {
         const s = samples[i];
+        // Relaxed polarity guard (±14 LSB tolerance for real H.264 noise, never zeros valid bg!)
         let polarityFactor = 1.0;
-        if (logoValue >= 128) {
-          const overBright = Math.max(0, s.lum - (lumW + 2.0));
-          polarityFactor = Math.exp(-(overBright * overBright) / 14.0);
-        } else {
-          const underDark = Math.max(0, lumW - 2.0 - s.lum);
-          polarityFactor = Math.exp(-(underDark * underDark) / 14.0);
+        if (lumSpread <= 28) {
+          if (logoValue >= 128) {
+            const overBright = Math.max(0, s.lum - (curLum + 4.0));
+            polarityFactor = Math.exp(-(overBright * overBright) / 196.0);
+          } else {
+            const underDark = Math.max(0, curLum - 4.0 - s.lum);
+            polarityFactor = Math.exp(-(underDark * underDark) / 196.0);
+          }
         }
-        const diffEst = s.lum - estBgLum;
-        const affinityFactor = 1.0 / (1.0 + (diffEst * diffEst) / 144.0);
+        // Bilateral affinity around clean boundary reference luminance
+        const diffRef = s.lum - refLum;
+        const affinityFactor = 1.0 / (1.0 + (diffRef * diffRef) / affDenom);
         const w = s.baseW * polarityFactor * affinityFactor;
         rSum += s.r * w;
         gSum += s.g * w;
@@ -249,54 +325,70 @@ export function removeWatermark(
         wSum += w;
       }
 
-      const bi = (r * rw + c) * 3;
       if (wSum > 1e-7) {
-        bgEst[bi] = rSum / wSum;
-        bgEst[bi + 1] = gSum / wSum;
-        bgEst[bi + 2] = bSum / wSum;
+        bgEst[oi] = rSum / wSum;
+        bgEst[oi + 1] = gSum / wSum;
+        bgEst[oi + 2] = bSum / wSum;
       } else {
-        bgEst[bi] = data[curIdx];
-        bgEst[bi + 1] = data[curIdx + 1];
-        bgEst[bi + 2] = data[curIdx + 2];
+        // Fallback to clean sample matching refLum — NEVER to the watermark pixel itself!
+        let bestS = samples[0];
+        let bestD = Math.abs(samples[0].lum - refLum);
+        for (let i = 1; i < samples.length; i++) {
+          const dd = Math.abs(samples[i].lum - refLum);
+          if (dd < bestD) {
+            bestD = dd;
+            bestS = samples[i];
+          }
+        }
+        bgEst[oi] = bestS.r;
+        bgEst[oi + 1] = bestS.g;
+        bgEst[oi + 2] = bestS.b;
       }
     }
   }
 
-  // 2. Linear Least-Squares Optimal Gain Calibration & Anti-Black-Star Guard:
-  // Solves W - bgEst = optScale * alphaMap * (logoValue - bgEst) over the star core.
+  // 2. Robust Optimal Gain Calibration (solves W - bgEst = optScale * alphaMap * (logoValue - bgEst))
+  // Allows high-opacity video watermarks (up to 95% white!) to calibrate fully instead of clamping low.
   let sumNum = 0;
   let sumDen = 0;
+  let coreExcessSum = 0;
+  let coreExcessCnt = 0;
   for (let r = 0; r < rh; r++) {
     for (let c = 0; c < rw; c++) {
       const a = alphaMap[r * rw + c] * userGain;
       if (a < 0.05) continue;
-      const bi = (r * rw + c) * 3;
+      const oi = (r * rw + c) * 3;
       const bgLum =
-        0.299 * bgEst[bi] + 0.587 * bgEst[bi + 1] + 0.114 * bgEst[bi + 2];
-      const idx = ((y + r) * imgW + (x + c)) * 4;
+        0.299 * bgEst[oi] + 0.587 * bgEst[oi + 1] + 0.114 * bgEst[oi + 2];
       const lum =
-        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        0.299 * orig[oi] + 0.587 * orig[oi + 1] + 0.114 * orig[oi + 2];
       const diff = logoValue >= 128 ? lum - bgLum : bgLum - lum;
       const span =
         logoValue >= 128
-          ? Math.max(12, 255 - bgLum)
-          : Math.max(12, bgLum);
+          ? Math.max(10, 255 - bgLum)
+          : Math.max(10, bgLum);
       const pred = a * span;
       sumNum += diff * pred;
       sumDen += pred * pred;
+      if (a >= 0.18) {
+        coreExcessSum += diff;
+        coreExcessCnt++;
+      }
     }
   }
 
   const optScale = sumDen > 0 ? sumNum / sumDen : 0;
-  // If optScale <= 0.04, there is NO bright watermark at this location — do NOT subtract
-  // white from dark pixels (prevents stamping a black star on non-watermarked areas!).
-  if (optScale <= 0.04) {
+  const meanCoreExcess = coreExcessCnt > 0 ? coreExcessSum / coreExcessCnt : 0;
+  // Anti-black-star guard: if there is truly NO bright watermark at all, leave pixels 100% untouched.
+  if (optScale <= 0.04 && meanCoreExcess <= 2.5) {
     return;
   }
 
-  const clampedScale = Math.max(0.25, Math.min(1.85, optScale));
+  const clampedScale = Math.max(0.35, Math.min(2.35, optScale > 0.04 ? optScale : 1.0));
 
-  // 3. Inverse Alpha Unblending + H.264 Dilated Rim Suppression + Zero-Ghost Clamp:
+  // 3. Pass 1: Full Inverse-Alpha Unblending + Pass 2: Residual Ghost & H.264 Halo Elimination
+  // Ensures high-opacity, soft-blurred, or slightly thicker video watermarks are COMPLETELY erased
+  // (never just dimmed to a lower-brightness ghost star!).
   for (let row = 0; row < rh; row++) {
     for (let col = 0; col < rw; col++) {
       const alphaIdx = row * rw + col;
@@ -306,46 +398,87 @@ export function removeWatermark(
 
       const alpha = Math.min(aBase * clampedScale, 0.96);
       const imgIdx = ((y + row) * imgW + (x + col)) * 4;
-      const bi = alphaIdx * 3;
+      const oi = alphaIdx * 3;
 
-      // Normalized relative alpha (0..1 across the star peak) for smooth rim + core stabilization
-      const normA = Math.min(1, Math.max(aBase, eBase * 0.65) / 0.38);
-      const blend = Math.min(0.78, Math.pow(normA, 0.35) * 0.78);
+      const bgLum =
+        0.299 * bgEst[oi] + 0.587 * bgEst[oi + 1] + 0.114 * bgEst[oi + 2];
+      const wLum =
+        0.299 * orig[oi] + 0.587 * orig[oi + 1] + 0.114 * orig[oi + 2];
 
-      // Subtle deterministic micro-dither (+/-0.5 LSB) so smooth regions never look flat
+      // Determine whether this pixel is genuinely elevated by the watermark (vs already matching bg)
+      const beforeExcess = logoValue >= 128 ? wLum - bgLum : bgLum - wLum;
+
+      // Clipped white/black center pixels cannot be inverted algebraically -> reconstruct cleanly from bgEst
+      const isClipped =
+        logoValue >= 128 ? wLum >= 248 : wLum <= 7;
+
+      // Base stabilization blend: stronger in videoMode & core to wipe H.264 ghosting cleanly
+      const normA = Math.min(1, Math.max(aBase, eBase * 0.72) / 0.34);
+      const baseBlend = videoMode
+        ? Math.min(0.92, Math.pow(normA, 0.28) * 0.92)
+        : Math.min(0.78, Math.pow(normA, 0.35) * 0.78);
+      const blend = isClipped ? 1.0 : baseBlend;
+
+      // Matched natural CMOS micro-grain so erased patch never looks plastic or flat
       const hash = (((x + col) * 374761393 + (y + row) * 668265263) ^ 0x5bf03635) >>> 0;
-      const dither = ((hash & 3) - 1.5) * 0.35;
+      const dither = ((hash & 7) - 3.5) * (grainAmp * 0.42);
 
+      // First compute inverse-alpha restored channels
+      const tmpR =
+        alpha > 0.001 && !isClipped
+          ? (orig[oi] - alpha * logoValue) / (1.0 - alpha)
+          : orig[oi];
+      const tmpG =
+        alpha > 0.001 && !isClipped
+          ? (orig[oi + 1] - alpha * logoValue) / (1.0 - alpha)
+          : orig[oi + 1];
+      const tmpB =
+        alpha > 0.001 && !isClipped
+          ? (orig[oi + 2] - alpha * logoValue) / (1.0 - alpha)
+          : orig[oi + 2];
+
+      let outR = tmpR * (1 - blend) + (bgEst[oi] + dither) * blend;
+      let outG = tmpG * (1 - blend) + (bgEst[oi + 1] + dither) * blend;
+      let outB = tmpB * (1 - blend) + (bgEst[oi + 2] + dither) * blend;
+
+      // Pass 2 — Zero-Ghost Residual Eraser:
+      // If after Pass 1 a pixel INSIDE the watermark or its dilated halo is STILL brighter (for white star)
+      // or darker (for dark star) than the clean background, snap it cleanly to bgEst + grain
+      // so the watermark actually DISAPPEARS instead of just dropping in brightness!
+      const afterLum = 0.299 * outR + 0.587 * outG + 0.114 * outB;
+      const afterExcess = logoValue >= 128 ? afterLum - bgLum : bgLum - afterLum;
+      const excessThresh = videoMode ? 1.5 : 2.5;
+      if (beforeExcess > 1.8 && afterExcess > excessThresh) {
+        const snapStrength = Math.min(
+          1.0,
+          (afterExcess - excessThresh + 2.0) / 6.0
+        );
+        outR = outR * (1 - snapStrength) + (bgEst[oi] + dither) * snapStrength;
+        outG = outG * (1 - snapStrength) + (bgEst[oi + 1] + dither) * snapStrength;
+        outB = outB * (1 - snapStrength) + (bgEst[oi + 2] + dither) * snapStrength;
+      }
+
+      // Final tight per-channel ceiling/floor clamp inside the watermark footprint
+      const haloWeight = Math.min(1, eBase / (videoMode ? 0.015 : 0.025));
+      const tol = videoMode ? 0.8 : 1.5;
       for (let c = 0; c < 3; c++) {
-        const watermarked = data[imgIdx + c];
-        const bVal = bgEst[bi + c] + dither;
-        let restored =
-          alpha > 0.001
-            ? (watermarked - alpha * logoValue) / (1.0 - alpha)
-            : watermarked;
-
-        // Smoothly suppress any H.264 / JPEG resampling rim using clean directional background estimate
-        restored = restored * (1 - blend) + bVal * blend;
-
-        // Zero-Ghost & Anti-Black-Star Clamp:
-        // For a white star (logoValue >= 128), any remaining brightness above bVal inside the star or its
-        // 2px H.264 halo is residual star ghosting — clamp ceiling to bVal + tiny tolerance, and floor to bVal - tiny tolerance.
+        const watermarked = orig[oi + c];
+        const bVal = bgEst[oi + c] + dither;
+        let restored = c === 0 ? outR : c === 1 ? outG : outB;
         if (logoValue >= 128) {
-          const haloWeight = Math.min(1, eBase / 0.025);
-          const maxAllowed = watermarked * (1 - haloWeight) + (bVal + 1.5) * haloWeight;
-          const minAllowed = Math.min(watermarked, bVal - 1.5);
+          const maxAllowed = watermarked * (1 - haloWeight) + (bVal + tol) * haloWeight;
+          const minAllowed = Math.min(watermarked, bVal - (videoMode ? 1.5 : 2.0));
           restored = Math.max(minAllowed, Math.min(maxAllowed, restored));
         } else {
-          const haloWeight = Math.min(1, eBase / 0.025);
-          const minAllowed = watermarked * (1 - haloWeight) + (bVal - 1.5) * haloWeight;
-          const maxAllowed = Math.max(watermarked, bVal + 1.5);
+          const minAllowed = watermarked * (1 - haloWeight) + (bVal - tol) * haloWeight;
+          const maxAllowed = Math.max(watermarked, bVal + (videoMode ? 1.5 : 2.0));
           restored = Math.max(minAllowed, Math.min(maxAllowed, restored));
         }
-
         data[imgIdx + c] = Math.max(0, Math.min(255, Math.round(restored)));
       }
     }
   }
+  void imgH;
 }
 
 export function getWatermarkInfo(width: number, height: number): WatermarkBox {
@@ -942,12 +1075,14 @@ export function removeCustomRegionWatermark(
     }
   }
 
-  // If user marked a Gemini/Veo 4-point star box, attempt exact inverse-alpha unblending first!
+  // If user marked a Gemini/Veo 4-point star box, attempt exact inverse-alpha unblending first,
+  // and automatically fall back to bilateral surface inpainting if significant ghost contrast remains!
+  let usePatchInpaint = kind !== 'star' || !bgImg;
   if (kind === 'star' && bgImg) {
     const size = Math.max(14, Math.min(imgW - 4, imgH - 4, Math.round(Math.min(rw, rh))));
     const baseCx = rx + rw * 0.5;
     const baseCy = ry + rh * 0.5;
-    let best = { x: Math.max(0, Math.round(baseCx - size * 0.5)), y: Math.max(0, Math.round(baseCy - size * 0.5)), size, score: -1, gain: 0.9 };
+    let best = { x: Math.max(0, Math.round(baseCx - size * 0.5)), y: Math.max(0, Math.round(baseCy - size * 0.5)), size, score: -1, gain: 1.0 };
     const sMin = Math.max(14, Math.round(size * 0.72));
     const sMax = Math.min(imgW - 4, imgH - 4, Math.round(size * 1.28));
     const sStep = Math.max(2, Math.round((sMax - sMin) / 8) || 2);
@@ -967,11 +1102,31 @@ export function removeCustomRegionWatermark(
     }
     const wm: WatermarkBox = { x: best.x, y: best.y, size: best.size, width: best.size, height: best.size };
     const roi = getRoi(imgW, imgH, wm);
-    const alpha = buildAlpha(bgImg, roi, wm, Math.max(0.75, best.gain));
-    removeWatermark(imageData, alpha, roi, { alphaGain: 1, logoValue: polarity === 'dark' ? 0 : 255 });
-  } else {
-    // Full-region bilateral 8-directional surface inpainting with edge-feathering
-    const feather = Math.max(2, Math.round(Math.min(rw, rh) * 0.08));
+    const alpha = buildAlpha(bgImg, roi, wm, Math.max(0.95, best.gain));
+    removeWatermark(imageData, alpha, roi, {
+      alphaGain: 1,
+      logoValue: polarity === 'dark' ? 0 : 255,
+      videoMode: true,
+    });
+
+    const midDelta = innerAbsDiff();
+    if (beforeDelta > 6 && midDelta > Math.max(4.0, beforeDelta * 0.25)) {
+      // Restore original box pixels before full bilateral patch inpaint so no half-erased rim contaminates
+      for (let r = 0; r < rh; r++) {
+        for (let c = 0; c < rw; c++) {
+          const o = ((ry + r) * imgW + (rx + c)) * 4;
+          const b = (r * rw + c) * 3;
+          data[o] = beforeSnap[b];
+          data[o + 1] = beforeSnap[b + 1];
+          data[o + 2] = beforeSnap[b + 2];
+        }
+      }
+      usePatchInpaint = true;
+    }
+  }
+  if (usePatchInpaint) {
+    // Full-region bilateral 8-directional surface inpainting with tight 2px edge-feathering
+    const feather = 2;
     const orig = new Uint8ClampedArray(data);
     const dirs = [
       [-1, 0],
@@ -3608,7 +3763,15 @@ export class VideoWatermarkEngine {
     const secCtx = secCanvas.getContext('2d', { willReadFrequently: true })!;
 
     const applyTunerConfig = (cfg: Partial<TunerOptions>) => {
-      activeGain = cfg.gain ?? 0.9;
+      // Keep base alpha map near full strength (optScale inside removeWatermark auto-calibrates exact opacity
+      // per frame, preventing under-subtraction / dimmed ghost stars on high-opacity video watermarks).
+      const rawGain = cfg.gain ?? 1.0;
+      activeGain =
+        cfg.mode === 'ai_pill'
+          ? rawGain
+          : opts.manualOverride
+          ? rawGain
+          : Math.max(0.95, rawGain);
       activeMode = cfg.mode ?? 'veo';
       wm = resolveBox(base, srcWidth, srcHeight, cfg);
       roi = getRoi(srcWidth, srcHeight, wm);
@@ -3727,7 +3890,6 @@ export class VideoWatermarkEngine {
           if (preDet.matchFound) {
             detectionConfirmed = true;
             detectedName = preDet.name;
-            residualReductionPct = Math.min(99, Math.max(65, Math.round(preDet.score * 100)));
             applyTunerConfig({
               gain: preDet.gain,
               offsetX: preDet.offsetX,
@@ -3737,6 +3899,52 @@ export class VideoWatermarkEngine {
               mode: preDet.mode === 'ai_pill' ? 'ai_pill' : 'veo',
               secondaryMark: preDet.secondaryMark,
             });
+
+            // Measure REAL before/after watermark contrast drop on the brightest sampled frame
+            // so residualReductionPct reflects true removal efficiency (not just detection score!)
+            const measureDeltaOnFrame = (imgD: ImageData) => {
+              const pad = Math.max(5, Math.round(wm.size * 0.22));
+              const bx0 = Math.max(0, wm.x - pad);
+              const by0 = Math.max(0, wm.y - pad);
+              const bx1 = Math.min(srcWidth - 1, wm.x + wm.width + pad);
+              const by1 = Math.min(srcHeight - 1, wm.y + wm.height + pad);
+              let outSum = 0;
+              let outCnt = 0;
+              for (let yy = by0; yy <= by1; yy += 2) {
+                for (let xx = bx0; xx <= bx1; xx += 2) {
+                  if (xx >= wm.x && xx < wm.x + wm.width && yy >= wm.y && yy < wm.y + wm.height) continue;
+                  const oo = (yy * srcWidth + xx) * 4;
+                  outSum += 0.299 * imgD.data[oo] + 0.587 * imgD.data[oo + 1] + 0.114 * imgD.data[oo + 2];
+                  outCnt++;
+                }
+              }
+              const outMean = outCnt > 0 ? outSum / outCnt : 128;
+              let inSum = 0;
+              let inCnt = 0;
+              for (let yy = wm.y; yy < Math.min(srcHeight, wm.y + wm.height); yy += 2) {
+                for (let xx = wm.x; xx < Math.min(srcWidth, wm.x + wm.width); xx += 2) {
+                  const oo = (yy * srcWidth + xx) * 4;
+                  const lm = 0.299 * imgD.data[oo] + 0.587 * imgD.data[oo + 1] + 0.114 * imgD.data[oo + 2];
+                  inSum += Math.abs(lm - outMean);
+                  inCnt++;
+                }
+              }
+              return inCnt > 0 ? inSum / inCnt : 0;
+            };
+
+            const probeFrame = sampledFrames[Math.min(sampledFrames.length - 1, Math.floor(sampledFrames.length * 0.5))];
+            const testCopy = new ImageData(new Uint8ClampedArray(probeFrame.data), srcWidth, srcHeight);
+            const bDel = measureDeltaOnFrame(testCopy);
+            if (activeMode === 'ai_pill') {
+              removeAiPillWatermark(testCopy, { x: wm.x, y: wm.y, width: wm.width, height: wm.height }, activeGain);
+            } else {
+              removeWatermark(testCopy, alpha, roi, { alphaGain: 1, logoValue, videoMode: true });
+            }
+            const aDel = measureDeltaOnFrame(testCopy);
+            residualReductionPct =
+              bDel > 0.5
+                ? Math.max(0, Math.min(100, Math.round(((bDel - aDel) / bDel) * 100)))
+                : Math.min(99, Math.max(70, Math.round(preDet.score * 100)));
           } else if (opts.strictRequireWatermark && !opts.preDetectedMatch) {
             // Strict mode: DO NOT fake-encode an untouched watermarked video!
             input.dispose?.();
@@ -3905,7 +4113,7 @@ export class VideoWatermarkEngine {
             secPx,
             secAlpha,
             { x: 0, y: 0, width: secRoi.width, height: secRoi.height },
-            { alphaGain: 1, logoValue }
+            { alphaGain: 1, logoValue, videoMode: true }
           );
           secCtx.putImageData(secPx, 0, 0);
           srcCtx.drawImage(secCanvas, secRoi.x, secRoi.y);
@@ -3935,7 +4143,11 @@ export class VideoWatermarkEngine {
             activeGain
           );
         } else {
-          removeWatermark(px, alpha, region, { alphaGain: 1, logoValue });
+          removeWatermark(px, alpha, region, {
+            alphaGain: 1,
+            logoValue,
+            videoMode: true,
+          });
         }
         roiCtx.putImageData(px, 0, 0);
         srcCtx.drawImage(roiCanvas, roi.x, roi.y);

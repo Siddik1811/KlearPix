@@ -2662,7 +2662,7 @@ export default function App() {
                             <input
                               type="range"
                               min="0.30"
-                              max="1.60"
+                              max="2.20"
                               step="0.02"
                               value={vidTuner.gain}
                               onChange={(e) =>
@@ -2771,6 +2771,10 @@ export default function App() {
                           {cleanVideoOutput.outHeight || vidDimensions.height}px · Lossless Audio Intact
                           {cleanVideoOutput.detectedName
                             ? ` · ${cleanVideoOutput.detectedName}`
+                            : ''}
+                          {typeof cleanVideoOutput.residualReductionPct === 'number' &&
+                          cleanVideoOutput.residualReductionPct > 0
+                            ? ` · ${cleanVideoOutput.residualReductionPct}% contrast cleared`
                             : ''}
                         </p>
                       </div>
